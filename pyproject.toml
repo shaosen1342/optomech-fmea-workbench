@@ -1,0 +1,11 @@
+[project]
+name = "optomech-fmea-workbench"
+version = "4.1.0"
+description = "AIAG & VDA 5th-Ed Opto-Mechanical DFMEA / DFMA / DVP&R / PFMEA / Control Plan / FMEA-MSR Engineering Workbench"
+requires-python = ">=3.10"
+dependencies = [
+    "openpyxl>=3.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/shaosen1342/optomech-fmea-workbench"

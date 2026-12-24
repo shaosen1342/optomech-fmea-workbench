@@ -1,0 +1,29 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local sensitive / proprietary engineering inputs & logs (NEVER commit)
+inputs/
+outputs/
+*.step
+*.stp
+*.stpz
+*.STEP
+*.STP
+*.glb
+*.iges
+*.igs
+*.dwg
+*.dxf
+*.pdf
+*.docx
+.env
+.env.*
+*.key
+*.pem
+.DS_Store
+Thumbs.db

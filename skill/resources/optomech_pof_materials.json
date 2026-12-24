@@ -1,0 +1,134 @@
+{
+  "schema_version": "1.0.0",
+  "notice": "以下参数均为公开工程手册典型标称参考值，仅用于 DFMEA 早期解析量级估算；正式图纸冻结与仿真签核前必须核对本地材料库或供应商 COA 物性单并保留 [需图纸/规格书复核] 追踪。",
+  "metals": {
+    "Al_6061_T6": {
+      "name": "铝合金 Al 6061-T6",
+      "cte_ppm_K": 23.6,
+      "E_MPa": 68900.0,
+      "nu": 0.33,
+      "k_W_mK": 167.0,
+      "source": "ASM Handbook Vol.2 / MatWeb 典型值 [需材料库复核]"
+    },
+    "Al_7075_T6": {
+      "name": "铝合金 Al 7075-T6",
+      "cte_ppm_K": 23.4,
+      "E_MPa": 71700.0,
+      "nu": 0.33,
+      "k_W_mK": 130.0,
+      "source": "ASM Handbook Vol.2 典型值 [需材料库复核]"
+    },
+    "SUS304": {
+      "name": "奥氏体不锈钢 SUS304",
+      "cte_ppm_K": 17.3,
+      "E_MPa": 193000.0,
+      "nu": 0.29,
+      "k_W_mK": 16.2,
+      "source": "GB/T 20878 / ASM 典型值 [需材料库复核]"
+    },
+    "Ti_6Al_4V": {
+      "name": "钛合金 Ti-6Al-4V (TC4)",
+      "cte_ppm_K": 8.6,
+      "E_MPa": 113800.0,
+      "nu": 0.34,
+      "k_W_mK": 6.7,
+      "source": "ASM Aerospace Spec 典型值 [需材料库复核]"
+    },
+    "Kovar_4J29": {
+      "name": "可伐合金 Kovar (4J29)",
+      "cte_ppm_K": 5.3,
+      "E_MPa": 138000.0,
+      "nu": 0.317,
+      "k_W_mK": 17.3,
+      "source": "YB/T 5231 典型值 [需材料库复核]"
+    },
+    "Invar_36": {
+      "name": "殷钢 Invar 36 (4J36)",
+      "cte_ppm_K": 1.2,
+      "E_MPa": 141000.0,
+      "nu": 0.29,
+      "k_W_mK": 10.5,
+      "source": "ASTM F1684 典型值 [需材料库复核]"
+    },
+    "C10200_OFHC": {
+      "name": "无氧铜 C10200 (TU1)",
+      "cte_ppm_K": 17.0,
+      "E_MPa": 117000.0,
+      "nu": 0.34,
+      "k_W_mK": 391.0,
+      "source": "ASM Copper Handbook 典型值 [需材料库复核]"
+    }
+  },
+  "optical_glasses": {
+    "H_K9L_NBK7": {
+      "name": "光学冕牌玻璃 H-K9L / N-BK7",
+      "cte_ppm_K": 7.1,
+      "E_MPa": 82000.0,
+      "nu": 0.206,
+      "sigma_allow_S1_MPa": 15.0,
+      "dn_dT_1e6_K": 3.0,
+      "source": "CDGM / SCHOTT 光学玻璃目录标称值（工程许用S1计入研磨微裂纹安全降额）[需复核]"
+    },
+    "Fused_Silica_JGS1": {
+      "name": "熔融石英 Fused Silica (JGS1)",
+      "cte_ppm_K": 0.55,
+      "E_MPa": 72700.0,
+      "nu": 0.16,
+      "sigma_allow_S1_MPa": 20.0,
+      "dn_dT_1e6_K": 10.0,
+      "source": "Corning 7980 / CDGM 典型值 [需复核]"
+    },
+    "HighIndex_Lanthanum": {
+      "name": "高折射率镧系光学玻璃 (如 H-LaK / D-ZK 类代表)",
+      "cte_ppm_K": 7.0,
+      "E_MPa": 90000.0,
+      "nu": 0.25,
+      "sigma_allow_S1_MPa": 12.0,
+      "dn_dT_1e6_K": 4.5,
+      "source": "光学设计典型代表值 [具体牌号需图纸与玻璃库复核]"
+    }
+  },
+  "adhesives_and_tim": {
+    "Rigid_UV_Acrylate_Baseline": {
+      "name": "常规纯UV丙烯酸酯结构胶（风险对照基线）",
+      "vol_shrinkage_pct": 2.8,
+      "G_shear_MPa": 350.0,
+      "Tg_C": 65.0,
+      "silicone_free": true,
+      "astm_e595_compliant": false,
+      "warning": "金属盲孔易UV阴影假固化，且收缩率高、低温模量高易致玻璃S1开裂"
+    },
+    "LowShrink_DualCure_Optic": {
+      "name": "光腔准入：无机填料改性低收缩 UV+热双固化无硅光学胶",
+      "vol_shrinkage_pct": 1.3,
+      "G_shear_MPa": 120.0,
+      "Tg_C": 110.0,
+      "silicone_free": true,
+      "astm_e595_TML_max_pct": 1.0,
+      "astm_e595_CVCM_max_pct": 0.1,
+      "astm_e595_compliant": true,
+      "source": "光学级低挥发双固化胶选型规范目标窗 [具体牌号需COA复核]"
+    },
+    "Flex_LowMod_Sealant_SiliconeFree": {
+      "name": "窗口缓冲：低模量低挥发无硅柔性密封胶",
+      "vol_shrinkage_pct": 1.0,
+      "G_shear_MPa": 1.25,
+      "Tg_C": -60.0,
+      "allow_shear_strain_pct": 8.0,
+      "silicone_free": true,
+      "astm_e595_TML_max_pct": 1.0,
+      "astm_e595_CVCM_max_pct": 0.1,
+      "astm_e595_compliant": true,
+      "source": "低温-40°C大跨度玻璃窗口柔顺缓冲选型规范目标窗 [具体牌号需COA复核]"
+    },
+    "SiliconeFree_LowOutgas_TIM": {
+      "name": "LD热沉界面：无硅低挥发导热界面脂/垫",
+      "k_W_mK": 2.5,
+      "silicone_free": true,
+      "astm_e595_TML_max_pct": 1.0,
+      "astm_e595_CVCM_max_pct": 0.1,
+      "astm_e595_compliant": true,
+      "source": "短波激光光腔禁硅导热界面规范目标窗 [具体牌号需COA复核]"
+    }
+  }
+}

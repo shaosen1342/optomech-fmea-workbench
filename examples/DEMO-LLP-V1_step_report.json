@@ -1,0 +1,196 @@
+{
+  "schemaVersion": "1.1",
+  "status": "ok",
+  "source": {
+    "name": "DEMO-LLP-V1.STEP",
+    "size": 0,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "model": {
+    "kind": "assembly",
+    "instanceCount": 9,
+    "extentsMm": [
+      55.0,
+      32.0,
+      14.0
+    ],
+    "instances": [
+      {
+        "node": "NAUO1",
+        "MeshName": "主外壳-v1",
+        "extentMm": [
+          55.0,
+          32.0,
+          14.0
+        ],
+        "volumeMm3": 9990.0,
+        "brep": {
+          "faceCount": 166,
+          "cylindricalDiametersMm": [
+            1.0,
+            1.25,
+            1.6,
+            2.5,
+            3.0,
+            3.2,
+            3.6,
+            4.0,
+            10.0,
+            11.0
+          ]
+        }
+      },
+      {
+        "node": "NAUO7",
+        "MeshName": "LD-TO56-v1",
+        "extentMm": [
+          10.0,
+          5.55,
+          5.55
+        ],
+        "volumeMm3": 55.4,
+        "brep": {
+          "faceCount": 32,
+          "cylindricalDiametersMm": [
+            0.45,
+            1.2,
+            3.55,
+            4.4,
+            5.6
+          ]
+        }
+      },
+      {
+        "node": "NAUO8",
+        "MeshName": "鲍威尔棱镜-v1",
+        "extentMm": [
+          5.5,
+          6.0,
+          6.0
+        ],
+        "volumeMm3": 155.1,
+        "brep": {
+          "faceCount": 4,
+          "cylindricalDiametersMm": [
+            6.0
+          ]
+        }
+      },
+      {
+        "node": "NAUO9",
+        "MeshName": "准直透镜-v1",
+        "extentMm": [
+          2.8,
+          6.0,
+          6.0
+        ],
+        "volumeMm3": 56.5,
+        "brep": {
+          "faceCount": 12,
+          "cylindricalDiametersMm": [
+            6.0
+          ]
+        }
+      },
+      {
+        "node": "NAUO10",
+        "MeshName": "柱面镜-v1",
+        "extentMm": [
+          5.0,
+          23.0,
+          4.0
+        ],
+        "volumeMm3": 336.5,
+        "brep": {
+          "faceCount": 10,
+          "cylindricalDiametersMm": [
+            35.6
+          ]
+        }
+      },
+      {
+        "node": "NAUO3",
+        "MeshName": "散热筒-v1",
+        "extentMm": [
+          22.5,
+          11.0,
+          11.0
+        ],
+        "volumeMm3": 892.2,
+        "brep": {
+          "faceCount": 65,
+          "cylindricalDiametersMm": [
+            1.5,
+            3.7,
+            4.6,
+            5.6,
+            7.45,
+            8.45,
+            9.0,
+            11.0
+          ]
+        }
+      },
+      {
+        "node": "NAUO4",
+        "MeshName": "透镜整形托-v1",
+        "extentMm": [
+          18.52,
+          8.0,
+          8.0
+        ],
+        "volumeMm3": 498.7,
+        "brep": {
+          "faceCount": 30,
+          "cylindricalDiametersMm": [
+            2.4,
+            4.46,
+            5.4,
+            6.0,
+            6.5,
+            8.0
+          ]
+        }
+      },
+      {
+        "node": "NAUO5",
+        "MeshName": "封盖-v1",
+        "extentMm": [
+          7.0,
+          10.8,
+          10.8
+        ],
+        "volumeMm3": 341.8,
+        "brep": {
+          "faceCount": 29,
+          "cylindricalDiametersMm": [
+            1.8,
+            4.0,
+            5.0,
+            7.0,
+            8.0,
+            10.8
+          ]
+        }
+      },
+      {
+        "node": "NAUO6",
+        "MeshName": "LD压环-v1",
+        "extentMm": [
+          2.0,
+          8.0,
+          8.0
+        ],
+        "volumeMm3": 74.4,
+        "brep": {
+          "faceCount": 14,
+          "cylindricalDiametersMm": [
+            1.2,
+            3.5,
+            8.0
+          ]
+        }
+      }
+    ]
+  }
+}
