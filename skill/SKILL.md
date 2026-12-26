@@ -9,12 +9,12 @@ description: >-
 
 # 光机第五版 DFMEA / DFMA 编制与终审规范（`optomech-dfmea` v4.0）
 
-> 本技能沉淀光机与精密组件第五版 DFMEA + DFMA + FMEA-MSR 全闭环实战方法论（v4.0，覆盖 `T0.1~T4.3` 全部 16 项能力与 10 套自动化脚本生态）。通用光机单位、敏感自由度、GB/T 公差链与脆性 `S1` 判据直接遵循 `optomech-design` 技能，三维模型解析直接调用 `step-document-reader` 技能，此处不重复基础表。
+> 本技能沉淀光机与精密组件第五版 DFMEA + DFMA + FMEA-MSR 全闭环实战方法论（v4.0，覆盖 `T0.1~T4.3` 全部 16 项能力与 10 套自动化脚本生态）。通用光机单位、敏感自由度、GB/T 公差链与脆性 `S1` 判据直接遵循 `optomech-creo-gbt-design` 技能，三维模型解析优先调用 `step-document-reader` 技能（若当前环境未安装，可回退使用 `cad-precheck-clean` 或技能内置 `scripts/` 解析工具），此处不重复基础表。
 
 ## 1. 标准五步作业流
 
 ### 步骤 1：从三维 STEP 实测提取物理配合真相（严禁脱离几何凭空编造）
-1. 调用 `step-document-reader` 解析源 STEP（输出至 `outputs/<project>_step_parse`，**严禁改动源目录文件**）。
+1. 优先调用 `step-document-reader` 解析源 STEP（若当前环境未安装 `step-document-reader`，可回退使用 `cad-precheck-clean` 或技能内置 `scripts/` 解析工具；输出至 `outputs/<project>_step_parse`，**严禁改动源目录文件**）。
 2. 提取装配父子树与全部零件世界坐标包围盒（注意：导出 `.glb` 节点坐标单位为 **米 `m`**，须 `× 1000` 换算为 **`mm`**），定位主光轴、空气间距（如 `BFL`、镜间腔、扩束腔、窗口内缩量）及相邻零件最小距离。
 3. **重点排查 6 类 CAD 几何高危硬伤**（直接转化为 `AP=H` 核心条目）：
    - **零标称间隙光学孔**：玻璃外圆与金属内孔同尺寸（如 `φ6.00 vs φ6.00 mm`）且无避胶槽 → 低温 `-40°C` 冷浸 `ΔCTE` 挤压致第一主拉应力 `S1` 超限开裂。
