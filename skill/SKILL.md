@@ -60,10 +60,10 @@ description: >-
 
 ### 步骤 5：Excel 模板公式联动、防损写出与 `project-sync` 交付校验
 1. 详细模板样式、原生第五版 AP 公式及 `openpyxl` 六大避坑细则见 [Excel 模板与公式防损指南](references/excel_template_hygiene.md)。
-2. 生成 JSON 分册或最终 `.xlsx` 后，必须运行 [第五版 DFMEA 自动化校验器](scripts/validate_dfmea_5th.py)（含 `--scorecard` 100 分制 IATF 16949 成熟度评分卡）完成 1000 组 AP 矩阵、8 项工程红线、语义反模式及工作簿视图卫生核验，确认 `0 Error` 且成熟度得分 `≥ 90` 后再交付；随后按需运行 [四表联动派生引擎](scripts/cascade_dvpr_pfmea.py) 一键生成《五维噪声 P-图 / DVP&R / 样件 PFMEA（严重度 S 原值继承）/ 控制计划》下游联动包：
+2. 生成 JSON 分册或最终 `.xlsx` 后，必须运行 [第五版 DFMEA 自动化校验器](scripts/validate_dfmea_5th.py)（`--scorecard` 输出 100 分制 IATF 16949 成熟度评分卡并在空数据、`Error > 0` 或得分 `< 90` 时返回非零退出码；仅展示不阻断请用 `--scorecard-advisory`）完成 1000 组 AP 矩阵、8 项工程红线、语义反模式及工作簿视图卫生核验，确认 `0 Error` 且成熟度得分 `≥ 90` 后再交付；随后按需运行 [四表联动派生引擎](scripts/cascade_dvpr_pfmea.py) 一键生成《五维噪声 P-图 / DVP&R / 样件 PFMEA（严重度 S 原值继承）/ 控制计划》下游联动包（非演示项目**必须**通过 `--cascade-map <项目映射.json>` 提供含 `noises` 与 DVP&R/PFMEA/CP 字段的显式映射；仅内置 `DEMO-LLP-V1` 演示数据可省略）：
    ```powershell
    python -I -B -X utf8 "skill\scripts\validate_dfmea_5th.py" --xlsx "<DFMEA交付件.xlsx>" --scorecard
-   python -I -B -X utf8 "skill\scripts\cascade_dvpr_pfmea.py" --dfmea-xlsx "<DFMEA交付件.xlsx>" --out "<下游四表联动包.xlsx>" --archive "outputs/<project>\<下游四表联动包.xlsx>"
+   python -I -B -X utf8 "skill\scripts\cascade_dvpr_pfmea.py" --dfmea-xlsx "<DFMEA交付件.xlsx>" --cascade-map "<项目映射.json>" --out "<下游四表联动包.xlsx>" --archive "outputs/<project>\<下游四表联动包.xlsx>"
    ```
 3. 若存在 `[需图纸/规格书复核]` 参数或处于 `"决定"` 待批状态的 ECN，按 `project-sync` 技能在 `.project/pending_updates.json` 登记 `G03（待复验）` 与 `G06（待批准）` 跟踪项。
 
@@ -84,13 +84,13 @@ description: >-
 
 | # | 脚本文件 | 对应任务 | 核心职责与闭环位置 | 常用自检 / 调用入口（`python -I -B -X utf8 scripts/<脚本>`） |
 |---|---|---|---|---|
-| 1 | [validate_dfmea_5th.py](scripts/validate_dfmea_5th.py) | `T0.2` / `T0.3` | 第五版 1000 格 AP 矩阵校验、8 项红线、IATF 16949 语义防呆与 100 分制成熟度评分卡 | `--self-test --xlsx "<DFMEA.xlsx>" --owners "A,B,C" --scorecard` |
-| 2 | [reconcile_2d_drawing.py](scripts/reconcile_2d_drawing.py) | `T1.1` | 3D STEP + 2D 图纸/规格书公差自动对账（`ISO 10110 0/~5/`、`GB/T 1182/1800`、`[需复核]` 消解与冲突预警） | `--self-test` / `--dfmea "<DFMEA.xlsx>" --step-report "<report.json>" --spec-text "<spec.txt>"` |
-| 3 | [drbfm_step_diff.py](scripts/drbfm_step_diff.py) | `T1.4` | 丰田 `DRBFM` 双版本 STEP 几何差分（体积/面数/特征直径变化点与 GD3 审查清单） | `--self-test "<report.json>"` / `--old "<old.json>" --new "<new.json>"` |
-| 4 | [cascade_dvpr_pfmea.py](scripts/cascade_dvpr_pfmea.py) | `T1.3` / `T2.1` / `T2.3` / `T2.4` | 四表一键级联生成（五维噪声 P-图、`Telcordia/IEC` DVP&R、严重度 `S` 原值继承 PFMEA、特殊特性与控制计划） | `--dfmea-xlsx "<DFMEA.xlsx>" --out "<下游四表联动包.xlsx>" --archive "<归档副本.xlsx>"` |
-| 5 | [close_evidence_receipt.py](scripts/close_evidence_receipt.py) | `T2.2` | CAE 仿真与首件摸底报告回执闭环（SHA-256 存证、`决定→完成`、`opt_S` 不变、动态重算 `D/AP` 并同步 `.project/pending_updates.json`） | `--self-test` / `--xlsx "<DFMEA.xlsx>" --out "<新副本.xlsx>" --receipt "<receipt.json>"` |
+| 1 | [validate_dfmea_5th.py](scripts/validate_dfmea_5th.py) | `T0.2` / `T0.3` | 第五版 1000 格 AP 矩阵逐格核验、8 项红线、IATF 16949 语义防呆与 100 分制门禁评分卡 | `--self-test` / `--xlsx "<DFMEA.xlsx>" --owners "A,B,C" --scorecard`（仅展示用 `--scorecard-advisory`） |
+| 2 | [reconcile_2d_drawing.py](scripts/reconcile_2d_drawing.py) | `T1.1` | 3D STEP + 2D 图纸/规格书公差自动对账（`ISO 10110 0/~5/`、`GB/T 1182/1800`、`[需复核]` 消解与冲突预警） | `--self-test`（独立安装时须传 `--dfmea-xlsx` 与 `--step-report`） / `--dfmea-xlsx "<DFMEA.xlsx>" --step-report "<report.json>" --spec-text "<spec.txt>"` |
+| 3 | [drbfm_step_diff.py](scripts/drbfm_step_diff.py) | `T1.4` | 丰田 `DRBFM` 双版本 STEP 几何差分（体积/面数/特征直径变化点与 GD3 审查清单） | `--self-test "<report.json>"` / `--old-report "<old.json>" --new-report "<new.json>"` |
+| 4 | [cascade_dvpr_pfmea.py](scripts/cascade_dvpr_pfmea.py) | `T1.3` / `T2.1` / `T2.3` / `T2.4` | 四表一键级联生成（五维噪声 P-图、`Telcordia/IEC` DVP&R、严重度 `S` 原值继承 PFMEA、特殊特性与控制计划） | `--dfmea-xlsx "<DFMEA.xlsx>" [--cascade-map "<map.json>"] --out "<下游四表联动包.xlsx>" --archive "<归档副本.xlsx>"` |
+| 5 | [close_evidence_receipt.py](scripts/close_evidence_receipt.py) | `T2.2` | CAE 仿真与首件摸底报告回执闭环（SHA-256 存证、`决定→完成`、`opt_S` 不变、动态重算 `D/AP` 并同步 `.project/pending_updates.json`） | `--self-test`（独立安装时须传 `--dfmea-xlsx` 与 `--evidence-file`） / `--dfmea-xlsx "<DFMEA.xlsx>" --row-id "<ID>" --evidence-file "<报告>" --evidence-doc "<编号>" --close-date "<YYYY-MM-DD>" --new-o <O> --new-d <D> --out "<新副本.xlsx>"` |
 | 6 | [pof_optomech_calc.py](scripts/pof_optomech_calc.py) | `T1.2` / `T3.1` | 失效物理四合一参数化验算（低温 `-40°C` 脆性 `S1`、胶层收缩偏心、阳极氧化 WC/RSS 配合、双金属热弯曲） | `self-test` / `{brittle-s1,adhesive-shift,anodize-fit,thermal-bow}` |
 | 7 | [build_fmea_msr.py](scripts/build_fmea_msr.py) | `T3.2` | 光-机-热-电-软一体化 `FMEA-MSR`（AIAG-VDA Table C3.4 `S×F×M` 1000 格原生公式 + `FTTI`/安全状态看板） | `--self-test` / `--out "<FMEA-MSR.xlsx>" --archive "<归档副本.xlsx>"` |
-| 8 | [scaffold_from_base.py](scripts/scaffold_from_base.py) | `T4.1` | 五大光机标准模块母版 DFMEA 裁剪脚手架（一键注入项目参数复用 `≥70%~85%` 条目并双场景验证） | `--verify-library` / `--modules MOD-SYS,MOD-LD,... --out "<scaffold.json>"` |
-| 9 | [feedback_8d_to_base.py](scripts/feedback_8d_to_base.py) | `T4.2` | 试产不良与售后 `8D` 客诉逆向校准母版库（自动诊断 `O/D` 低估或漏项并生成受控 `[LL]` 升级提案，零原地修改母版库） | `--self-test` / `--report-8d "<8d.json>" --out-dir "<输出目录>"` |
-| 10 | [redteam_iatf_audit.py](scripts/redteam_iatf_audit.py) | `T4.3` | 10 维红蓝对抗式第三方 IATF 16949 / 客户 SQE 挑刺审核引擎（含 4 类漏洞对抗注入与草稿/冻结双轨门禁） | `--self-test` / `--dfmea "<DFMEA.xlsx>" --downstream "<下游联动包.xlsx>" --out-md "<audit.md>"` |
+| 8 | [scaffold_from_base.py](scripts/scaffold_from_base.py) | `T4.1` | 五大光机标准模块母版 DFMEA 裁剪脚手架（一键注入项目参数复用 `≥70%~85%` 条目并双场景验证） | `--verify-library` / `--modules MOD-SYS,MOD-LD,... [--out "<scaffold.json>"]` |
+| 9 | [feedback_8d_to_base.py](scripts/feedback_8d_to_base.py) | `T4.2` | 试产不良与售后 `8D` 客诉逆向校准母版库（自动诊断 `O/D` 低估或漏项并生成受控 `[LL]` 升级提案，零原地修改母版库） | `--self-test` / `--input-8d "<8d.json>" --out-json "<proposals.json>" --out-md "<proposals.md>"` |
+| 10 | [redteam_iatf_audit.py](scripts/redteam_iatf_audit.py) | `T4.3` | 10 维红蓝对抗式第三方 IATF 16949 / 客户 SQE 挑刺审核引擎（含 4 类漏洞对抗注入与草稿/冻结双轨门禁） | `--self-test` / `--dfmea-xlsx "<DFMEA.xlsx>" --cascade-xlsx "<下游联动包.xlsx>" --out-md "<audit.md>"` |

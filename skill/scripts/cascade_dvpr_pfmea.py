@@ -15,9 +15,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -340,9 +342,9 @@ def extract_dfmea_rows(dfmea_xlsx: Path) -> Tuple[Dict[str, str], List[Dict[str,
         remark = str(ws.cell(r, 28).value or "")
         m = id_re.match(remark.strip())
         rid = m.group(1) if m else f"ROW-{r}"
-        s_val = int(ws.cell(r, 8).value)
-        o_val = int(ws.cell(r, 12).value)
-        d_val = int(ws.cell(r, 14).value)
+        s_val = val5.parse_rating_1_10(ws.cell(r, 8).value, f"R{r}.S")
+        o_val = val5.parse_rating_1_10(ws.cell(r, 12).value, f"R{r}.O")
+        d_val = val5.parse_rating_1_10(ws.cell(r, 14).value, f"R{r}.D")
         ap_val = val5.calc_ap_5th(s_val, o_val, d_val)
         rows.append({
             "excel_row": r,
@@ -370,14 +372,47 @@ def extract_dfmea_rows(dfmea_xlsx: Path) -> Tuple[Dict[str, str], List[Dict[str,
     return meta, rows
 
 
-def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive: Path | None = None) -> Dict[str, Any]:
+def build_companion_workbook(
+    dfmea_xlsx: Path,
+    out_workspace: Path,
+    out_archive: Path | None = None,
+    cascade_map: Dict[str, Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
     """Build and verify the 4-sheet downstream companion workbook from a validated DFMEA workbook.
 
     :param dfmea_xlsx: Source validated DFMEA .xlsx path.
     :param out_workspace: Target workspace output .xlsx path.
     :param out_archive: Optional archive copy path kept SHA-256 identical.
+    :param cascade_map: Optional explicit row_id -> cascade metadata dictionary overriding built-in defaults.
     """
+    val5.ensure_distinct_paths(out_workspace, [dfmea_xlsx], label="--out")
+    if out_archive is not None:
+        val5.ensure_distinct_paths(out_archive, [dfmea_xlsx, out_workspace], label="--archive")
+
     meta, rows = extract_dfmea_rows(dfmea_xlsx)
+    active_map = cascade_map if cascade_map is not None else ROW_CASCADE_MAP
+    action_rows_preflight = [rd for rd in rows if rd["opt_pc"] not in ("", "无")]
+    missing_ids = sorted({rd["row_id"] for rd in action_rows_preflight if rd["row_id"] not in active_map})
+    if missing_ids:
+        raise ValueError(
+            f"Missing cascade mapping entries for row IDs {missing_ids}. "
+            "Supply --cascade-map <json> with entries for all action rows."
+        )
+    noise_buckets: Dict[str, List[str]] = {f"N{i}": [] for i in range(1, 6)}
+    for rd in rows:
+        info = active_map.get(rd["row_id"])
+        if info is None:
+            continue
+        noises = info.get("noises")
+        if not isinstance(noises, list) or not noises:
+            raise ValueError(f"Cascade map entry for {rd['row_id']} must define non-empty 'noises' list (N1..N5)")
+        for nf in noises:
+            if nf not in noise_buckets:
+                raise ValueError(f"Cascade map entry for {rd['row_id']} has unknown noise factor {nf!r}")
+            noise_buckets[nf].append(rd["row_id"])
+    uncovered_preflight = [k for k, v in noise_buckets.items() if not v]
+    if uncovered_preflight:
+        raise ValueError(f"Uncovered P-Diagram noise factors before write: {uncovered_preflight}")
     wb = openpyxl.Workbook()
 
     font_title = Font(name="微软雅黑", size=13, bold=True, color="1F4E79")
@@ -428,8 +463,8 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
     quads = [
         ("输入信号\n(Input)", "电/光/机械基准输入", "恒流/APC驱动电流(mA)、TO-56 激光器发射光束、整机 Z=0 安装底面与双定位凸台机械基准", "100%", "LD规格书 / 整机接口ICD", "已定义", "明确能量流与几何基准输入边界"),
         ("理想输出\n(Ideal Output)", "目标测量功能响应", "工作距离处高均匀度(≥80%)、窄线宽(FWHM≤50~80μm)、高直线度(Smile≤±25μm)的合规安全测量线激光 [需规格书复核]", "100%", "光学规格书 / 终检标准", "已量化", "全部光学指标拆解为 6 自由度"),
-        ("控制因子\n(Control Factors)", "设计可调参数(对应PC)", "透镜无热化负dn/dT选材、扩孔容胶间隙(φ6.06/23.5×4.5mm)、无硅低收缩双固化胶、防呆凸台与止口、宽角AR膜、半运动学底座", "26 项措施", "2D工程图 / BOM / ECN", "已闭环", "直接转化为 DFMEA 预防措施(降O)"),
-        ("非预期输出\n(Error States)", "失效状态(对应FM/FE)", "热离焦线宽展宽、激光安全热点超AEL、首尾照度失衡、鬼影副线、低温-40°C玻璃S1碎裂、内腔结露、开机热弯曲漂移", "28 条失效链", "DFMEA表格(R10:R37)", "100%追溯", "每项非预期输出均对应明确 FE/FM"),
+        ("控制因子\n(Control Factors)", "设计可调参数(对应PC)", "透镜无热化负dn/dT选材、扩孔容胶间隙(φ6.06/23.5×4.5mm)、无硅低收缩双固化胶、防呆凸台与止口、宽角AR膜、半运动学底座", f"{len(action_rows_preflight)} 项措施", "2D工程图 / BOM / ECN", "已闭环", "直接转化为 DFMEA 预防措施(降O)"),
+        ("非预期输出\n(Error States)", "失效状态(对应FM/FE)", "热离焦线宽展宽、激光安全热点超AEL、首尾照度失衡、鬼影副线、低温-40°C玻璃S1碎裂、内腔结露、开机热弯曲漂移", f"{len(rows)} 条失效链", f"DFMEA表格(R10:R{9 + len(rows)})", "100%追溯", "每项非预期输出均对应明确 FE/FM"),
     ]
     for idx, q in enumerate(quads):
         r = 5 + idx
@@ -453,11 +488,7 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
         c.font, c.fill, c.alignment, c.border = font_sec, fill_navy, al_c, bdr
     ws_p.row_dimensions[11].height = 24
 
-    noise_buckets: Dict[str, List[str]] = {f"N{i}": [] for i in range(1, 6)}
-    for rd in rows:
-        info = ROW_CASCADE_MAP.get(rd["row_id"], {"noises": ["N1"]})
-        for nf in info["noises"]:
-            noise_buckets[nf].append(rd["row_id"])
+    # noise_buckets already validated from active_map in preflight (no silent N1 fallback)
 
     noise_strategies = {
         "N1": "几何防错(凸台/止口/扩孔)+一次装夹同轴+氧化膜厚预补偿+主动闭环调芯",
@@ -512,7 +543,12 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
     ws_dvp.row_dimensions[1].height = 28
 
     ws_dvp.merge_cells("A2:K2")
-    ws_dvp["A2"] = '= "顺查/逆查勾稽校验：共派生验证项 " & COUNTA(A5:A30) & " 项（对应 DFMEA 全部 26 项 AP=H/M 质量隐患点，覆盖率 100%）"'
+    action_rows = action_rows_preflight
+    last_r = 4 + len(action_rows) if action_rows else 5
+    ws_dvp["A2"] = (
+        f'= "顺查/逆查勾稽校验：共派生验证项 " & COUNTA(A5:A{last_r}) '
+        f'& " 项（对应 DFMEA 全部 {len(action_rows)} 项措施条目，覆盖率 100%）"'
+    )
     ws_dvp["A2"].font, ws_dvp["A2"].fill, ws_dvp["A2"].alignment = font_L, fill_L, al_l
     ws_dvp.row_dimensions[2].height = 22
 
@@ -528,10 +564,9 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
         c.font, c.fill, c.alignment, c.border = font_sec, fill_navy, al_c, bdr
     ws_dvp.row_dimensions[4].height = 26
 
-    action_rows = [rd for rd in rows if rd["opt_pc"] not in ("", "无")]
     for idx, rd in enumerate(action_rows, 1):
         r = 4 + idx
-        cmap = ROW_CASCADE_MAP[rd["row_id"]]
+        cmap = active_map[rd["row_id"]]
         vals = [
             f"DVP-{idx:02d}", rd["row_id"], rd["ap"], rd["focus"], cmap["dvpr_std"],
             rd["opt_dc"], cmap["sample"], cmap["accept"], rd["owner"], rd["target_date"],
@@ -556,7 +591,11 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
     ws_pf.row_dimensions[1].height = 28
 
     ws_pf.merge_cells("A2:Q2")
-    ws_pf["A2"] = '= "严重度原值继承校验：继承项 " & COUNTA(A5:A30) & " 条 | 严重度降级违例 = " & SUMPRODUCT(--(E5:E30<>F5:F30)) & " 例 | 本工位防错锁定 = " & COUNTIF(Q5:Q30,"*本工位*") & " 项"'
+    ws_pf["A2"] = (
+        f'= "严重度原值继承校验：继承项 " & COUNTA(A5:A{last_r}) '
+        f'& " 条 | 严重度降级违例 = " & SUMPRODUCT(--(E5:E{last_r}<>F5:F{last_r})) '
+        f'& " 例 | 本工位防错锁定 = " & COUNTIF(Q5:Q{last_r},"*本工位*") & " 项"'
+    )
     ws_pf["A2"].font, ws_pf["A2"].fill, ws_pf["A2"].alignment = font_L, fill_L, al_l
     ws_pf.row_dimensions[2].height = 22
 
@@ -580,7 +619,7 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
 
     for idx, rd in enumerate(action_rows, 1):
         r = 4 + idx
-        cmap = ROW_CASCADE_MAP[rd["row_id"]]
+        cmap = active_map[rd["row_id"]]
         pf_ap = val5.calc_ap_5th(rd["s"], cmap["po"], cmap["pd"])
         vals = [
             f"PF-{idx:02d}", rd["row_id"], cmap["op_step"], rd["filter_type"], rd["s"], f"=E{r}",
@@ -598,7 +637,7 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
                 c.number_format = "0"
         ws_pf.row_dimensions[r].height = estimate_height([(rd["fe"], 28.0), (cmap["proc_fm"], 26.0), (cmap["proc_pc"], 26.0)], min_h=34)
 
-    pf_end = 4 + len(action_rows)
+    pf_end = last_r
     ws_pf.conditional_formatting.add(f"O5:O{pf_end}", CellIsRule(operator="equal", formula=['"H"'], fill=fill_H, font=font_H))
     ws_pf.conditional_formatting.add(f"O5:O{pf_end}", CellIsRule(operator="equal", formula=['"M"'], fill=fill_M, font=font_M))
     ws_pf.conditional_formatting.add(f"O5:O{pf_end}", CellIsRule(operator="equal", formula=['"L"'], fill=fill_L, font=font_L))
@@ -614,7 +653,12 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
     ws_cp.row_dimensions[1].height = 28
 
     ws_cp.merge_cells("A2:K2")
-    ws_cp["A2"] = '= "四表对齐校验：控制计划受控特性 = " & COUNTA(A5:A30) & " 项（安全[S]=" & COUNTIF(D5:D30,"*[S]*") & " / 关键[CC]=" & COUNTIF(D5:D30,"*[CC]*") & " / 重要[SC]=" & COUNTIF(D5:D30,"*[SC]*") & "）"'
+    ws_cp["A2"] = (
+        f'= "四表对齐校验：控制计划受控特性 = " & COUNTA(A5:A{last_r}) '
+        f'& " 项（安全[S]=" & COUNTIF(D5:D{last_r},"*[S]*") '
+        f'& " / 关键[CC]=" & COUNTIF(D5:D{last_r},"*[CC]*") '
+        f'& " / 重要[SC]=" & COUNTIF(D5:D{last_r},"*[SC]*") & "）"'
+    )
     ws_cp["A2"].font, ws_cp["A2"].fill, ws_cp["A2"].alignment = font_L, fill_L, al_l
     ws_cp.row_dimensions[2].height = 22
 
@@ -633,7 +677,7 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
 
     for idx, rd in enumerate(action_rows, 1):
         r = 4 + idx
-        cmap = ROW_CASCADE_MAP[rd["row_id"]]
+        cmap = active_map[rd["row_id"]]
         vals = [
             f"CP-{idx:02d}", f"{rd['row_id']} / PF-{idx:02d}", f"='样件PFMEA级联输入'!C{r}", f"='样件PFMEA级联输入'!D{r}",
             rd["child"], f"='样件PFMEA级联输入'!J{r}", cmap["accept"], cmap["proc_dc"],
@@ -658,21 +702,37 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
         s_obj.page_setup.orientation = s_obj.ORIENTATION_LANDSCAPE
 
     out_workspace.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(out_workspace)
-    ws_sha = hashlib.sha256(out_workspace.read_bytes()).hexdigest()
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".tmp_cascade_", suffix=".xlsx", dir=str(out_workspace.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        wb.save(tmp_path)
+        # Built-in Closed-Loop Reconciliation Verification on temp file BEFORE publish
+        wb_v = openpyxl.load_workbook(tmp_path, data_only=False)
+        tabs = [bool(s.views.sheetView[0].tabSelected) for s in wb_v.worksheets]
+        assert tabs == [True, False, False, False], f"Bad tabSelected: {tabs}"
+        uncovered = [k for k, v in noise_buckets.items() if len(v) == 0]
+        assert not uncovered, f"Uncovered P-Diagram noise factors: {uncovered}"
+        src_ids = [rd["row_id"] for rd in action_rows]
+        dvp_ids = [str(wb_v["DVP&R设计验证计划"].cell(4 + i, 2).value or "") for i in range(1, len(action_rows) + 1)]
+        pf_ids = [str(wb_v["样件PFMEA级联输入"].cell(4 + i, 2).value or "") for i in range(1, len(action_rows) + 1)]
+        assert src_ids == dvp_ids == pf_ids, f"ID reconciliation mismatch: src={len(src_ids)}, dvp={len(dvp_ids)}, pf={len(pf_ids)}"
+
+        ws_sha = hashlib.sha256(tmp_path.read_bytes()).hexdigest()
+        os.replace(tmp_path, out_workspace)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
     if out_archive:
         out_archive.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(out_workspace, out_archive)
         arc_sha = hashlib.sha256(out_archive.read_bytes()).hexdigest()
         assert ws_sha == arc_sha, "Archive SHA-256 mismatch!"
-
-    # Built-in Closed-Loop Verification
-    wb_v = openpyxl.load_workbook(out_workspace, data_only=False)
-    tabs = [bool(s.views.sheetView[0].tabSelected) for s in wb_v.worksheets]
-    assert tabs == [True, False, False, False], f"Bad tabSelected: {tabs}"
-    uncovered = [k for k, v in noise_buckets.items() if len(v) == 0]
-    assert not uncovered, f"Uncovered P-Diagram noise factors: {uncovered}"
-    assert len(action_rows) == 26, f"Expected 26 cascaded action rows, got {len(action_rows)}"
 
     return {
         "status": "PASS",
@@ -693,14 +753,27 @@ def build_companion_workbook(dfmea_xlsx: Path, out_workspace: Path, out_archive:
 def main() -> int:
     parser = argparse.ArgumentParser(description="4-Table Downstream Cascade Engine (P-Diagram + DVP&R + PFMEA + CP)")
     parser.add_argument("--dfmea-xlsx", required=True, help="Source validated 5th-Ed DFMEA .xlsx workbook")
+    parser.add_argument("--cascade-map", help="Optional JSON file mapping DFMEA row_id -> DVP&R/PFMEA/CP metadata")
     parser.add_argument("--out", required=True, help="Output companion .xlsx path")
     parser.add_argument("--archive", help="Optional byte-identical archive copy path")
     args = parser.parse_args()
 
+    src_p = Path(args.dfmea_xlsx)
+    out_p = Path(args.out)
+    arc_p = Path(args.archive) if args.archive else None
+    protected = [src_p]
+    if args.cascade_map:
+        protected.append(Path(args.cascade_map))
+    val5.ensure_distinct_paths(out_p, protected, label="--out")
+    if arc_p is not None:
+        val5.ensure_distinct_paths(arc_p, [*protected, out_p], label="--archive")
+
+    ext_map = json.loads(Path(args.cascade_map).read_text(encoding="utf-8-sig")) if args.cascade_map else None
     summary = build_companion_workbook(
-        Path(args.dfmea_xlsx),
-        Path(args.out),
-        Path(args.archive) if args.archive else None,
+        src_p,
+        out_p,
+        arc_p,
+        cascade_map=ext_map,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

@@ -13,11 +13,147 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import sys
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+
+_STRICT_INT_1_10_RE = re.compile(r"^(?:[1-9]|10)$")
+
+
+def parse_rating_1_10(value: Any, label: str = "rating") -> int:
+    """Strictly parse an AIAG-VDA 1..10 integer rating without silent truncation.
+
+    Rejects booleans, floats (even integral-valued like 1.0 or 1.9), NaN/Inf,
+    empty values, and out-of-range integers. Allows stripped ASCII integer
+    strings matching '1'..'10' for compatibility with text-formatted cells.
+
+    :param value: Raw rating value from JSON, Excel, or CLI.
+    :param label: Diagnostic field label (e.g. 'S', 'O', 'D', 'new_o').
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be integer 1..10 (bool rejected), got {value!r}")
+    if isinstance(value, int):
+        if 1 <= value <= 10:
+            return value
+        raise ValueError(f"{label} must be in 1..10, got {value!r}")
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _STRICT_INT_1_10_RE.fullmatch(cleaned):
+            return int(cleaned)
+        raise ValueError(f"{label} must be integer string '1'..'10', got {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{label} must be finite integer 1..10, got {value!r}")
+    raise ValueError(f"{label} must be integer 1..10 (non-integer rejected), got {value!r}")
+
+
+def parse_xlsx_rating_1_10(value: Any, label: str = "rating") -> int:
+    """Strictly parse an Excel worksheet rating cell as numeric integer 1..10.
+
+    Rejects text strings like ``"1"`` because Excel comparison formulas treat
+    text as greater than numbers (e.g. ``"1">=9`` evaluates to TRUE -> AP='H').
+
+    :param value: Raw openpyxl cell value.
+    :param label: Diagnostic field label.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be numeric Excel integer 1..10 (text/bool/float rejected), got {value!r}")
+    if not (1 <= value <= 10):
+        raise ValueError(f"{label} must be in 1..10, got {value!r}")
+    return value
+
+
+def ap_excel_formula(s_col: str, o_col: str, d_col: str, row_idx: int) -> str:
+    """Build canonical native AIAG & VDA 5th-Ed Action Priority (AP) Excel formula.
+
+    :param s_col: Column letter for Severity S (1-10).
+    :param o_col: Column letter for Occurrence O (1-10).
+    :param d_col: Column letter for Detection D (1-10).
+    :param row_idx: 1-based worksheet row index.
+    """
+    s_ref, o_ref, d_ref = f"{s_col}{row_idx}", f"{o_col}{row_idx}", f"{d_col}{row_idx}"
+    return (
+        f'=IF(OR({s_ref}="",{o_ref}="",{d_ref}=""),"",'
+        f'IF({s_ref}>=9,IF({o_ref}>=6,"H",IF({o_ref}>=4,IF({d_ref}>=2,"H","M"),'
+        f'IF({o_ref}>=2,IF({d_ref}>=7,"H",IF({d_ref}>=5,"M","L")),"L"))),'
+        f'IF({s_ref}>=7,IF({o_ref}>=8,"H",IF({o_ref}>=6,IF({d_ref}>=2,"H","M"),'
+        f'IF({o_ref}>=4,IF({d_ref}>=7,"H","M"),IF({o_ref}>=2,IF({d_ref}>=5,"M","L"),"L")))),'
+        f'IF({s_ref}>=4,IF({o_ref}>=8,IF({d_ref}>=5,"H","M"),IF({o_ref}>=6,IF({d_ref}>=2,"M","L"),'
+        f'IF({o_ref}>=4,IF({d_ref}>=7,"M","L"),"L"))),'
+        f'IF({s_ref}>=2,IF({o_ref}>=8,IF({d_ref}>=5,"M","L"),"L"),"L")))))'
+    )
+
+
+def _normalize_excel_formula(expr: str) -> str:
+    """Normalize whitespace outside string literals, dollar anchors, and ASCII case.
+
+    Preserves exact content inside double-quoted literals so ``" H "`` never
+    compares equal to ``"H"``.
+
+    :param expr: Excel formula string.
+    """
+    out: List[str] = []
+    in_quote = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == '"':
+            out.append(ch)
+            if in_quote and i + 1 < n and expr[i + 1] == '"':
+                out.append('"')
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif in_quote:
+            out.append(ch)
+        elif ch.isspace() or ch == "$":
+            pass
+        else:
+            out.append(ch.upper())
+        i += 1
+    return "".join(out)
+
+
+def is_valid_ap_formula(formula: Any, s_col: str, o_col: str, d_col: str, row_idx: int) -> bool:
+    """Verify a cell holds the exact canonical 5th-Ed AP formula for the given row/columns.
+
+    :param formula: Raw cell value read from openpyxl (data_only=False).
+    :param s_col: Expected Severity column letter (e.g. 'H' or 'X').
+    :param o_col: Expected Occurrence column letter (e.g. 'L' or 'Y').
+    :param d_col: Expected Detection column letter (e.g. 'N' or 'Z').
+    :param row_idx: 1-based worksheet row index.
+    """
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return False
+    expected = _normalize_excel_formula(ap_excel_formula(s_col, o_col, d_col, row_idx))
+    actual = _normalize_excel_formula(formula)
+    return actual == expected
+
+
+def ensure_distinct_paths(output_path: Path, input_paths: Iterable[Path], label: str = "output") -> None:
+    """Ensure an output path cannot overwrite any read-only input (including symlinks/hardlinks).
+
+    :param output_path: Proposed output file path.
+    :param input_paths: Read-only input file paths to protect.
+    :param label: Diagnostic label for error messages.
+    """
+    out_resolved = Path(os.path.normcase(str(output_path.resolve())))
+    out_exists = output_path.exists()
+    for inp in input_paths:
+        inp_resolved = Path(os.path.normcase(str(inp.resolve())))
+        if out_resolved == inp_resolved:
+            raise ValueError(f"Refusing in-place overwrite: {label} {output_path} resolves to protected input {inp}")
+        if out_exists and inp.exists():
+            try:
+                if os.path.samefile(output_path, inp):
+                    raise ValueError(f"Refusing in-place overwrite: {label} {output_path} shares file identity with {inp}")
+            except OSError:
+                pass
 
 
 def calc_ap_5th(s: int, o: int, d: int) -> str:
@@ -27,7 +163,7 @@ def calc_ap_5th(s: int, o: int, d: int) -> str:
     :param o: Occurrence rating (1..10).
     :param d: Detection rating (1..10).
     """
-    if not all(isinstance(v, int) and 1 <= v <= 10 for v in (s, o, d)):
+    if not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 10 for v in (s, o, d)):
         raise ValueError(f"S/O/D must be integers in 1..10, got ({s!r}, {o!r}, {d!r})")
     if s >= 9:
         if o >= 6:
@@ -145,7 +281,9 @@ def audit_row_dict(
     warns: List[str] = []
     rid = str(row.get("row_id", "?"))
     try:
-        s, o, d = int(row["s"]), int(row["o"]), int(row["d"])
+        s = parse_rating_1_10(row["s"], "s")
+        o = parse_rating_1_10(row["o"], "o")
+        d = parse_rating_1_10(row["d"], "d")
         exp_ap = calc_ap_5th(s, o, d)
     except Exception as exc:
         return [f"[{rid}] invalid initial S/O/D: {exc}"], warns
@@ -180,7 +318,9 @@ def audit_row_dict(
         elif allowed_owners and owner not in allowed_owners:
             errs.append(f"[{rid}] owner_name {owner!r} not in allowed owners {sorted(allowed_owners)}")
         try:
-            os_, oo, od = int(row["opt_s"]), int(row["opt_o"]), int(row["opt_d"])
+            os_ = parse_rating_1_10(row["opt_s"], "opt_s")
+            oo = parse_rating_1_10(row["opt_o"], "opt_o")
+            od = parse_rating_1_10(row["opt_d"], "opt_d")
             exp_oap = calc_ap_5th(os_, oo, od)
             if os_ != s:
                 errs.append(f"[{rid}] opt_s={os_} != initial s={s} (Guideline 3.9.1 severity invariance)")
@@ -213,7 +353,23 @@ def compute_scorecard(rows: List[Dict[str, Any]], errs: List[str], warns: List[s
     :param warns: Total semantic warning list.
     :param has_4_sheets: Whether workbook includes block-diagram and special-characteristics tabs.
     """
-    n = max(len(rows), 1)
+    if not rows:
+        return {
+            "total_score": 0.0,
+            "pass_gate_90": False,
+            "dimensions": {
+                "1_5th_ed_ap_and_redline_compliance_25": 0.0,
+                "2_quantitative_function_and_dof_units_20": 0.0,
+                "3_design_poka_yoke_and_dvpr_evidence_20": 0.0,
+                "4_ap_H_and_QH_closure_to_L_20": 0.0,
+                "5_block_diagram_and_anti_hallucination_15": 0.0,
+            },
+            "row_count": 0,
+            "qh_closed": "0/0",
+            "invalid_rating_rows": 0,
+        }
+
+    n = len(rows)
     # 1. 5th-Ed Rule & AP Matrix Compliance (25 pts)
     s_compliance = max(0.0, 25.0 - 5.0 * len(errs) - 1.0 * len(warns))
 
@@ -226,25 +382,37 @@ def compute_scorecard(rows: List[Dict[str, Any]], errs: List[str], warns: List[s
 
     # 3. Design Poka-Yoke & PoF Prevention Depth (20 pts: action rows with concrete design anchors & evidence)
     act_rows = [r for r in rows if str(r.get("opt_pc") or "").strip() not in ("", "无")]
-    na = max(len(act_rows), 1)
-    poka_rows = sum(
-        1 for r in act_rows if re.search(DESIGN_ANCHOR_PATTERNS, str(r.get("opt_pc", ""))) and str(r.get("evidence") or "").strip()
-    )
-    s_poka = round(20.0 * (poka_rows / na), 1)
+    if act_rows:
+        poka_rows = sum(
+            1 for r in act_rows if re.search(DESIGN_ANCHOR_PATTERNS, str(r.get("opt_pc", ""))) and str(r.get("evidence") or "").strip()
+        )
+        s_poka = round(20.0 * (poka_rows / len(act_rows)), 1)
+    else:
+        s_poka = 0.0
 
     # 4. High-Risk & Quality Hazard Closure Rate (20 pts: all initial H and [QH] reduced to L)
     closed_ok = 0
     qh_total = 0
+    invalid_rating_rows = 0
     for r in rows:
-        s, o, d = int(r["s"]), int(r["o"]), int(r["d"])
+        try:
+            s = parse_rating_1_10(r["s"], "s")
+            o = parse_rating_1_10(r["o"], "o")
+            d = parse_rating_1_10(r["d"], "d")
+        except Exception:
+            invalid_rating_rows += 1
+            continue
         if calc_ap_5th(s, o, d) == "H" or is_quality_hazard(s, o):
             qh_total += 1
             try:
-                if calc_ap_5th(int(r["opt_s"]), int(r["opt_o"]), int(r["opt_d"])) == "L":
+                os_ = parse_rating_1_10(r["opt_s"], "opt_s")
+                oo = parse_rating_1_10(r["opt_o"], "opt_o")
+                od = parse_rating_1_10(r["opt_d"], "opt_d")
+                if calc_ap_5th(os_, oo, od) == "L":
                     closed_ok += 1
             except Exception:
                 pass
-    s_closure = round(20.0 * (closed_ok / max(qh_total, 1)), 1)
+    s_closure = 0.0 if invalid_rating_rows > 0 else round(20.0 * (closed_ok / max(qh_total, 1)), 1)
 
     # 5. Ecosystem Traceability (Block Diagram + Special Characteristics + Review Tags) (15 pts)
     has_review_markers = any(
@@ -256,7 +424,7 @@ def compute_scorecard(rows: List[Dict[str, Any]], errs: List[str], warns: List[s
     total = round(s_compliance + s_quant + s_poka + s_closure + s_eco, 1)
     return {
         "total_score": total,
-        "pass_gate_90": total >= 90.0 and len(errs) == 0,
+        "pass_gate_90": total >= 90.0 and len(errs) == 0 and invalid_rating_rows == 0,
         "dimensions": {
             "1_5th_ed_ap_and_redline_compliance_25": s_compliance,
             "2_quantitative_function_and_dof_units_20": s_quant,
@@ -266,6 +434,7 @@ def compute_scorecard(rows: List[Dict[str, Any]], errs: List[str], warns: List[s
         },
         "row_count": len(rows),
         "qh_closed": f"{closed_ok}/{qh_total}",
+        "invalid_rating_rows": invalid_rating_rows,
     }
 
 
@@ -308,16 +477,36 @@ def audit_xlsx(
     for r in range(10, ws.max_row + 1):
         if all(ws.cell(r, c).value in (None, "") for c in range(1, 15)):
             continue
-        o_val = str(ws.cell(r, 15).value or "")
-        aa_val = str(ws.cell(r, 27).value or "")
-        if not o_val.startswith("=IF("):
-            errs.append(f"Row {r} Col O: expected native '=IF(...)' AP formula, got {o_val[:30]!r}")
-        if not aa_val.startswith("=IF("):
-            errs.append(f"Row {r} Col AA: expected native '=IF(...)' post-AP formula, got {aa_val[:30]!r}")
+        o_val = ws.cell(r, 15).value
+        aa_val = ws.cell(r, 27).value
+        if not is_valid_ap_formula(o_val, "H", "L", "N", r):
+            errs.append(
+                f"Row {r} Col O: AP formula mismatch (expected canonical 5th-Ed AP formula referencing H{r}/L{r}/N{r}), "
+                f"got {str(o_val or '')[:60]!r}"
+            )
+        if not is_valid_ap_formula(aa_val, "X", "Y", "Z", r):
+            errs.append(
+                f"Row {r} Col AA: post-AP formula mismatch (expected canonical 5th-Ed AP formula referencing X{r}/Y{r}/Z{r}), "
+                f"got {str(aa_val or '')[:60]!r}"
+            )
         for col_idx in (8, 12, 14, 24, 25, 26):
             nf = str(ws.cell(r, col_idx).number_format or "")
             if any(tok in nf.lower() for tok in ("yy", "mm", "dd")):
                 errs.append(f"Row {r} Col {col_idx}: date number_format={nf!r} corrupts 1-10 integer score")
+
+        for col_idx, lbl in ((8, "S"), (12, "O"), (14, "D")):
+            raw_v = ws.cell(r, col_idx).value
+            try:
+                parse_xlsx_rating_1_10(raw_v, f"R{r}.{lbl}")
+            except ValueError as exc:
+                errs.append(f"Row {r} Col {col_idx} ({lbl}): {exc}")
+        for col_idx, lbl in ((24, "opt_S"), (25, "opt_O"), (26, "opt_D")):
+            raw_v = ws.cell(r, col_idx).value
+            if raw_v not in (None, ""):
+                try:
+                    parse_xlsx_rating_1_10(raw_v, f"R{r}.{lbl}")
+                except ValueError as exc:
+                    errs.append(f"Row {r} Col {col_idx} ({lbl}): {exc}")
 
         rdict = {
             "row_id": f"R{r}",
@@ -359,15 +548,62 @@ def audit_xlsx(
     return errs, warns, extracted_rows, has_4_sheets
 
 
+def _reference_ap_oracle(s: int, o: int, d: int) -> str:
+    """Independent lookup-table oracle for AIAG-VDA 5th-Ed Appendix 1 AP matrix."""
+    # Map (s_band, o_band) -> (min_d_for_H, min_d_for_M); None means never reaches that level
+    s_band = 3 if s >= 9 else (2 if s >= 7 else (1 if s >= 4 else (0 if s >= 2 else -1)))
+    if s_band == -1:
+        return "L"
+    o_band = 4 if o >= 8 else (3 if o >= 6 else (2 if o >= 4 else (1 if o >= 2 else 0)))
+    rules: Dict[Tuple[int, int], Tuple[Optional[int], Optional[int]]] = {
+        (3, 4): (1, 1), (3, 3): (1, 1), (3, 2): (2, 1), (3, 1): (7, 5), (3, 0): (None, None),
+        (2, 4): (1, 1), (2, 3): (2, 1), (2, 2): (7, 1), (2, 1): (None, 5), (2, 0): (None, None),
+        (1, 4): (5, 1), (1, 3): (None, 2), (1, 2): (None, 7), (1, 1): (None, None), (1, 0): (None, None),
+        (0, 4): (None, 5), (0, 3): (None, None), (0, 2): (None, None), (0, 1): (None, None), (0, 0): (None, None),
+    }
+    h_min, m_min = rules[(s_band, o_band)]
+    if h_min is not None and d >= h_min:
+        return "H"
+    if m_min is not None and d >= m_min:
+        return "M"
+    return "L"
+
+
 def run_self_test() -> int:
-    """Exhaustively verify all 1000 (S,O,D) combinations of 5th-Ed AP matrix."""
+    """Cell-by-cell verify all 1000 (S,O,D) combinations plus strict parser & formula gates."""
     counts = {"H": 0, "M": 0, "L": 0}
+    mismatches: List[str] = []
     for s in range(1, 11):
         for o in range(1, 11):
             for d in range(1, 11):
-                counts[calc_ap_5th(s, o, d)] += 1
+                got = calc_ap_5th(s, o, d)
+                exp = _reference_ap_oracle(s, o, d)
+                if got != exp:
+                    mismatches.append(f"({s},{o},{d}): got {got}, expected {exp}")
+                counts[got] += 1
+    assert not mismatches, f"AP cell mismatches: {mismatches[:10]}"
     assert sum(counts.values()) == 1000 and counts == {"H": 318, "M": 214, "L": 468}, f"Unexpected matrix counts: {counts}"
-    print(f"SELF-TEST PASS: 1000/1000 5th-Ed AP combinations verified {counts}")
+
+    # Verify strict rating parser rejects booleans, floats, NaN/Inf, out-of-range
+    for bad in (1.9, 1.0, True, False, float("nan"), float("inf"), 0, 11, "", "9.0", None):
+        try:
+            parse_rating_1_10(bad, "test")
+            raise AssertionError(f"parse_rating_1_10 should have rejected {bad!r}")
+        except ValueError:
+            pass
+    assert parse_rating_1_10(9, "s") == 9 and parse_rating_1_10("10", "s") == 10
+
+    # Verify AP formula validator rejects spoofed =IF(1,"L","L") and wrong row refs
+    good_f = ap_excel_formula("H", "L", "N", 10)
+    assert is_valid_ap_formula(good_f, "H", "L", "N", 10)
+    assert is_valid_ap_formula(good_f.replace("H10", "$H$10"), "H", "L", "N", 10)
+    assert not is_valid_ap_formula('=IF(1,"L","L")', "H", "L", "N", 10)
+    assert not is_valid_ap_formula(good_f.replace('"H"', '" H "'), "H", "L", "N", 10)
+    assert not is_valid_ap_formula(ap_excel_formula("H", "L", "N", 11), "H", "L", "N", 10)
+
+    # Verify key spot-cells explicitly
+    assert calc_ap_5th(9, 6, 1) == "H" and calc_ap_5th(9, 4, 1) == "M" and calc_ap_5th(9, 4, 2) == "H"
+    print(f"SELF-TEST PASS: 1000/1000 5th-Ed AP cells matched oracle {counts}; strict parser & formula gates OK")
     return 0
 
 
@@ -377,7 +613,8 @@ def main() -> int:
     parser.add_argument("--json", nargs="*", help="JSON slice paths to validate")
     parser.add_argument("--xlsx", help="Final DFMEA .xlsx path to validate")
     parser.add_argument("--owners", help="Comma-separated allowed personal names")
-    parser.add_argument("--scorecard", action="store_true", help="Print 100-pt IATF 16949 DFMEA maturity scorecard")
+    parser.add_argument("--scorecard", action="store_true", help="Compute 100-pt scorecard and enforce >=90 delivery gate")
+    parser.add_argument("--scorecard-advisory", action="store_true", help="Print 100-pt scorecard without failing on <90")
     args = parser.parse_args()
 
     owners = {x.strip() for x in args.owners.split(",") if x.strip()} if args.owners else None
@@ -388,27 +625,44 @@ def main() -> int:
 
     errors: List[str] = []
     warnings: List[str] = []
-    all_rows: List[Dict[str, Any]] = []
-    has_4_sheets = False
+    artifact_scorecards: List[Tuple[str, Dict[str, Any]]] = []
 
     if args.json:
         for jp in args.json:
+            slice_rows: List[Dict[str, Any]] = []
+            slice_errs: List[str] = []
+            slice_warns: List[str] = []
             data = json.loads(Path(jp).read_text(encoding="utf-8"))
-            for row in data.get("rows", []):
-                all_rows.append(row)
-                re_e, re_w = audit_row_dict(row, allowed_owners=owners)
-                errors.extend(re_e)
-                warnings.extend(re_w)
+            rows_in = data.get("rows") if isinstance(data, dict) else None
+            if not isinstance(rows_in, list) or not rows_in:
+                slice_errs.append(f"JSON slice has 0 rows or missing 'rows' list: {jp}")
+            else:
+                for row in rows_in:
+                    slice_rows.append(row)
+                    re_e, re_w = audit_row_dict(row, allowed_owners=owners)
+                    slice_errs.extend(re_e)
+                    slice_warns.extend(re_w)
+            errors.extend(slice_errs)
+            warnings.extend(slice_warns)
+            if args.scorecard or args.scorecard_advisory:
+                sc_json = compute_scorecard(slice_rows, slice_errs, slice_warns, has_4_sheets=False)
+                label = f"json:{Path(jp).name}" if len(args.json) > 1 else "json"
+                artifact_scorecards.append((label, sc_json))
+
     if args.xlsx:
         xe, xw, xrows, has_4_sheets = audit_xlsx(Path(args.xlsx), allowed_owners=owners)
         errors.extend(xe)
         warnings.extend(xw)
-        if not all_rows:
-            all_rows = xrows
+        if args.scorecard or args.scorecard_advisory:
+            sc_xlsx = compute_scorecard(xrows, xe, xw, has_4_sheets=has_4_sheets)
+            artifact_scorecards.append(("xlsx", sc_xlsx))
 
-    if args.scorecard and all_rows:
-        sc = compute_scorecard(all_rows, errors, warnings, has_4_sheets)
-        print("SCORECARD:", json.dumps(sc, ensure_ascii=False, indent=2))
+    if args.scorecard or args.scorecard_advisory:
+        if len(artifact_scorecards) == 1:
+            print("SCORECARD:", json.dumps(artifact_scorecards[0][1], ensure_ascii=False, indent=2))
+        else:
+            out_sc = {name: sc_obj for name, sc_obj in artifact_scorecards}
+            print("SCORECARD:", json.dumps(out_sc, ensure_ascii=False, indent=2))
 
     if warnings:
         print(f"WARNINGS ({len(warnings)}):")
@@ -420,6 +674,14 @@ def main() -> int:
         for e in errors[:40]:
             print(" -", e)
         return 1
+    if args.scorecard:
+        if not artifact_scorecards:
+            print("AUDIT FAILED (scorecard gate requires at least one --json or --xlsx input)")
+            return 1
+        failed_gates = [(n, sc["total_score"]) for n, sc in artifact_scorecards if not sc["pass_gate_90"]]
+        if failed_gates:
+            print(f"AUDIT FAILED (scorecard gate < 90 or uncomputable: {failed_gates})")
+            return 1
     print("AUDIT PASS (0 errors)")
     return 0
 

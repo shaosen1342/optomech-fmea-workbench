@@ -93,15 +93,15 @@ def _cell_str(ws: Any, row: int, col: int) -> str:
 
 
 def _safe_int(val: Any) -> Optional[int]:
-    """Safely convert a cell value to int when possible.
+    """Strictly parse a 1..10 integer rating cell without silent float/bool truncation.
 
     :param val: Raw worksheet cell value.
     """
     if val is None or val == "":
         return None
     try:
-        return int(float(str(val).strip()))
-    except (ValueError, TypeError):
+        return val5.parse_rating_1_10(val, "cell")
+    except ValueError:
         return None
 
 
@@ -160,20 +160,34 @@ def load_dfmea_dataset(wb: Any) -> Dict[str, Any]:
     }
 
     rows: List[Dict[str, Any]] = []
+    invalid_rating_errors: List[str] = []
     for r in range(10, ws.max_row + 1):
         if all(ws.cell(r, c).value in (None, "") for c in range(1, 15)):
             continue
         remark = _cell_str(ws, r, 28)
         m_id = ROW_ID_RE.match(remark)
         rid = m_id.group(1) if m_id else f"ROW-{r}"
-        s = _safe_int(ws.cell(r, 8).value)
-        o = _safe_int(ws.cell(r, 12).value)
-        d = _safe_int(ws.cell(r, 14).value)
+
+        def _parse_cell(col: int, lbl: str) -> Optional[int]:
+            raw = ws.cell(r, col).value
+            if raw is None or raw == "":
+                return None
+            try:
+                return val5.parse_rating_1_10(raw, f"{rid}.{lbl}")
+            except ValueError as exc:
+                invalid_rating_errors.append(f"Row {r} ({rid}) col {col} ({lbl}): {exc}")
+                return None
+
+        s = _parse_cell(8, "S")
+        o = _parse_cell(12, "O")
+        d = _parse_cell(14, "D")
         ap = val5.calc_ap_5th(s, o, d) if all(v is not None for v in (s, o, d)) else ""
-        opt_s = _safe_int(ws.cell(r, 24).value)
-        opt_o = _safe_int(ws.cell(r, 25).value)
-        opt_d = _safe_int(ws.cell(r, 26).value)
+        opt_s = _parse_cell(24, "opt_S")
+        opt_o = _parse_cell(25, "opt_O")
+        opt_d = _parse_cell(26, "opt_D")
         opt_ap = val5.calc_ap_5th(opt_s, opt_o, opt_d) if all(v is not None for v in (opt_s, opt_o, opt_d)) else ""
+        if invalid_rating_errors:
+            meta["invalid_rating_errors"] = invalid_rating_errors
 
         opt_pc = _cell_str(ws, r, 17)
         opt_dc = _cell_str(ws, r, 18)
@@ -310,10 +324,20 @@ def load_cascade_dataset(wb: Any) -> Dict[str, Any]:
         src_s_raw = _resolve_formula_value(wb, ws_pf, ws_pf.cell(r, 5).value)
         inh_s_raw = ws_pf.cell(r, 6).value
         inh_s_resolved = _resolve_formula_value(wb, ws_pf, inh_s_raw)
-        po = _safe_int(ws_pf.cell(r, 12).value)
-        pd = _safe_int(ws_pf.cell(r, 14).value)
+        po_raw = ws_pf.cell(r, 12).value
+        pd_raw = ws_pf.cell(r, 14).value
+        po = _safe_int(po_raw)
+        pd = _safe_int(pd_raw)
         inh_s_int = _safe_int(inh_s_resolved)
-        pf_ap_calc = val5.calc_ap_5th(inh_s_int, po, pd) if all(v is not None for v in (inh_s_int, po, pd)) else ""
+        pf_rating_errs: List[str] = []
+        if inh_s_int is None:
+            pf_rating_errs.append(f"inherited_s={inh_s_resolved!r}")
+        if po is None:
+            pf_rating_errs.append(f"po={po_raw!r}")
+        if pd is None:
+            pf_rating_errs.append(f"pd={pd_raw!r}")
+        pf_ap_calc = val5.calc_ap_5th(inh_s_int, po, pd) if not pf_rating_errs else ""
+        ap_formula_raw = _cell_str(ws_pf, r, 15)
         data["pfmea_rows"].append({
             "excel_row": r,
             "pf_id": pf_id,
@@ -325,7 +349,9 @@ def load_cascade_dataset(wb: Any) -> Dict[str, Any]:
             "inherited_s": inh_s_int,
             "po": po,
             "pd": pd,
-            "ap_formula_raw": _cell_str(ws_pf, r, 15),
+            "rating_errors": pf_rating_errs,
+            "ap_formula_raw": ap_formula_raw,
+            "ap_formula_valid": val5.is_valid_ap_formula(ap_formula_raw, "F", "L", "N", r),
             "ap_calc": pf_ap_calc,
             "owner": _cell_str(ws_pf, r, 16),
             "lock_mode": _cell_str(ws_pf, r, 17),
@@ -526,7 +552,7 @@ def probe_02_unfrozen_specs(dfmea: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def probe_03_paper_closure(dfmea: Dict[str, Any]) -> Dict[str, Any]:
-    """Probe 3: Challenge 'paper closure' reality by auditing action status and completion dates.
+    """Probe 3: Challenge 'paper closure' reality by auditing action status, completion dates, and evidence.
 
     :param dfmea: Parsed DFMEA dataset dictionary.
     """
@@ -536,19 +562,66 @@ def probe_03_paper_closure(dfmea: Dict[str, Any]) -> Dict[str, Any]:
     completed = status_counter.get("完成", 0)
     in_progress = status_counter.get("执行", 0)
     planned_open = status_counter.get("决定", 0) + status_counter.get("开放", 0)
-    comp_date_filled = sum(1 for rd in action_rows if rd["comp_date"])
+    comp_date_filled = sum(1 for rd in action_rows if str(rd.get("comp_date") or "").strip())
+    evidence_filled = sum(1 for rd in action_rows if str(rd.get("evidence") or "").strip())
     planned_opt_l = sum(1 for rd in action_rows if rd["opt_ap"] == "L")
 
-    closure_rate = round(100.0 * completed / max(total_act, 1), 1)
+    def _is_valid_close_date(raw_date: Any) -> bool:
+        s = str(raw_date or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            return False
+        try:
+            datetime.strptime(s, "%Y-%m-%d")
+            return True
+        except ValueError:
+            return False
+
+    placeholder_pat = re.compile(r"^(?:待归档|待补|待提交|待上传|待定|无|n/?a|tbd|todo|-+)$", flags=re.IGNORECASE)
+
+    sha256_ev_pat = re.compile(r"SHA-256:\s*[0-9a-f]{64}", flags=re.IGNORECASE)
+
+    def _is_substantive_evidence(raw_ev: Any) -> bool:
+        s = str(raw_ev or "").strip()
+        if not s or placeholder_pat.fullmatch(s):
+            return False
+        if not sha256_ev_pat.search(s):
+            return False
+        return True
+
+    # A row is genuinely physically closed ONLY with status='完成' + valid calendar date + substantive evidence
+    incomplete_closed_ids = [
+        str(rd.get("row_id") or rd.get("excel_row") or "?")
+        for rd in action_rows
+        if rd["status"] == "完成"
+        and (not _is_valid_close_date(rd.get("comp_date")) or not _is_substantive_evidence(rd.get("evidence")))
+    ]
+    physically_closed = sum(
+        1
+        for rd in action_rows
+        if rd["status"] == "完成"
+        and _is_valid_close_date(rd.get("comp_date"))
+        and _is_substantive_evidence(rd.get("evidence"))
+    )
+    unclosed_count = total_act - physically_closed
+    closure_rate = round(100.0 * physically_closed / max(total_act, 1), 1)
     chk_done_cnt = sum(1 for item in dfmea["checklist"] if "已完成" in item.get("completion", ""))
 
     findings: List[str] = []
     blue_defense: List[str] = []
     required_actions: List[str] = []
 
-    if completed == 0 and total_act > 0:
+    if incomplete_closed_ids:
         findings.append(
-            f"[MAJOR 纸面闭环警告] 全部 {total_act} 条整改措施中，状态为「完成」仅 0 条（实物闭环率 0.0%），"
+            f"[CRITICAL 虚假/缺证闭环] 发现 {len(incomplete_closed_ids)} 条状态标为「完成」但缺少完成日期或证据回执的条目：{', '.join(incomplete_closed_ids[:20])}！严禁以空日期/空证据的「完成」文本冒充实物闭环。"
+        )
+        status = "REJECT"
+        severity = "CRITICAL"
+        required_actions.append(
+            "退回上述条目状态为「开放/执行」，或通过 close_evidence_receipt.py 补齐真实磁盘证据 SHA-256 与完成日期。"
+        )
+    elif physically_closed == 0 and total_act > 0:
+        findings.append(
+            f"[MAJOR 纸面闭环警告] 全部 {total_act} 条整改措施中，具备完整日期与证据的实物闭环仅 0 条（实物闭环率 0.0%），"
             f"「决定/开放」占 {planned_open}/{total_act}（{round(100.0 * planned_open / total_act, 1)}%），完成日期 100% 留空！"
             f"当前表内 {planned_opt_l}/{total_act} 条优化后 AP=L 仅为纸面规划目标值，严禁冒充已通过 DVT 实物验证或用于 PPAP 放行！"
         )
@@ -561,34 +634,39 @@ def probe_03_paper_closure(dfmea: Dict[str, Any]) -> Dict[str, Any]:
         required_actions.append(
             "建立 ECN 与 DVP&R 试验回执归档闭环机制（调用 close_evidence_receipt.py），仅在签发真实 CAE/实测报告编号后方可改状态为「完成」并填写完成日期。"
         )
-    elif closure_rate < 100.0:
+    elif unclosed_count > 0:
         findings.append(
-            f"[MINOR 未全量闭环] 当前实物闭环率 {closure_rate}%（完成 {completed}/{total_act}，执行中 {in_progress}，决定/开放 {planned_open}）。"
+            f"[MINOR 未全量闭环] 当前实物闭环率 {closure_rate}%（已验闭环 {physically_closed}/{total_act}，未闭环 {unclosed_count}，执行中 {in_progress}，决定/开放 {planned_open}）。"
         )
         status = "CONDITIONAL_PASS"
         severity = "MINOR"
-        required_actions.append("在 DVT 设计冻结评审前将剩余开放/决定项全部实测闭环至「完成」。")
+        required_actions.append("在 DVT 设计冻结评审前将剩余开放/决定项全部实测闭环至「完成」并附证据与完成日期。")
     else:
         status = "PASS"
         severity = "INFO"
 
-    blue_defense.append(
-        "诚信度良好：未在无真实测试报告的情况下伪造「完成」状态或虚假完成日期，且每条措施均预留了待归档报告/ECN 证据名称。"
-    )
+    if not incomplete_closed_ids:
+        blue_defense.append(
+            "诚信度良好：未在无真实测试报告与完成日期的情况下伪造「完成」状态，每条措施均预留或关联可追溯证据记录。"
+        )
 
     return {
         "probe_id": "P03",
         "name": "“纸面闭环”现实性挑刺",
         "status": status,
         "severity": severity,
-        "summary": f"实物闭环率 {closure_rate}%（完成 {completed} / 决定+开放 {planned_open} / 总措施 {total_act}），当前全部措施仍处规划阶段，不可冒充已通过 DVT 验证。",
+        "summary": f"实物闭环率 {closure_rate}%（已验闭环 {physically_closed} / 未闭环 {unclosed_count} / 总措施 {total_act}；缺证伪闭环 {len(incomplete_closed_ids)} 条）。",
         "metrics": {
             "total_action_rows": total_act,
             "status_distribution": dict(status_counter),
             "completed_count": completed,
+            "physically_closed_count": physically_closed,
+            "unclosed_action_count": unclosed_count,
+            "incomplete_closed_ids": incomplete_closed_ids,
             "planned_or_open_count": planned_open,
             "physical_closure_rate_pct": closure_rate,
             "completion_date_filled": comp_date_filled,
+            "evidence_filled": evidence_filled,
             "planned_opt_ap_L_count": planned_opt_l,
         },
         "findings": findings,
@@ -757,6 +835,7 @@ def probe_05_ecosystem_reconciliation(dfmea: Dict[str, Any], cascade: Dict[str, 
     missing_pf = sorted(action_ids - pf_ids)
     severity_dilutions: List[Dict[str, Any]] = []
     bad_ap_formulas: List[str] = []
+    bad_rating_rows: List[str] = []
     for pr in cascade["pfmea_rows"]:
         rid = pr["dfmea_id"]
         src_row = dfmea_by_id.get(rid)
@@ -774,12 +853,17 @@ def probe_05_ecosystem_reconciliation(dfmea: Dict[str, Any], cascade: Dict[str, 
                 "pfmea_inherited_s": pr["inherited_s"],
                 "raw_formula": pr["inherited_s_raw"],
             })
-        if not pr["ap_formula_raw"].startswith("=IF("):
+        if not pr.get("ap_formula_valid"):
             bad_ap_formulas.append(pr["pf_id"])
+        if pr.get("rating_errors"):
+            bad_rating_rows.append(f"{pr['pf_id']}({', '.join(pr['rating_errors'])})")
 
     if missing_pf:
         critical_err = True
         findings.append(f"[CRITICAL PFMEA漏继承] 样件 PFMEA 漏接 DFMEA 措施项：{missing_pf}。")
+    if bad_rating_rows:
+        critical_err = True
+        findings.append(f"[CRITICAL PFMEA评分非法] 样件 PFMEA 存在缺失或非整数 S/O/D：{bad_rating_rows[:5]}。")
     if severity_dilutions:
         critical_err = True
         findings.append(
@@ -792,7 +876,7 @@ def probe_05_ecosystem_reconciliation(dfmea: Dict[str, Any], cascade: Dict[str, 
 
     if bad_ap_formulas:
         critical_err = True
-        findings.append(f"[CRITICAL 公式失效] PFMEA 第五版 AP 公式缺失于：{bad_ap_formulas[:5]}。")
+        findings.append(f"[CRITICAL 公式失效] PFMEA 第五版规范 AP 公式缺失或被篡改于：{bad_ap_formulas[:5]}。")
 
     # 4. Control Plan Special Characteristics Consistency
     cp_ids = {r["dfmea_id"] for r in cascade["cp_rows"]}
@@ -1183,10 +1267,22 @@ def evaluate_all_probes(dfmea_wb: Any, cascade_wb: Any) -> Dict[str, Any]:
         freeze_blockers.append(f"存在 {len(reject_probes)} 项红线否决探针未通过 ({', '.join(reject_probes)})")
     if p02["metrics"]["hard_blocker_count"] > 0:
         freeze_blockers.append(f"存在 {p02['metrics']['hard_blocker_count']} 处关键规格 [需复核] 硬阻断项未冻结")
-    if p03["metrics"]["physical_closure_rate_pct"] < 100.0:
-        freeze_blockers.append(f"实物闭环率仅 {p03['metrics']['physical_closure_rate_pct']}%（0% DVT 证据闭环），禁止以纸面规划充当验证放行")
+    if p03["metrics"]["incomplete_closed_ids"]:
+        freeze_blockers.append(
+            f"存在 {len(p03['metrics']['incomplete_closed_ids'])} 条缺日期/缺证据的伪「完成」闭环项"
+        )
+    if p03["metrics"]["unclosed_action_count"] > 0:
+        freeze_blockers.append(
+            f"存在 {p03['metrics']['unclosed_action_count']} 条未完成实物闭环的措施（实物闭环率 {p03['metrics']['physical_closure_rate_pct']}%），禁止以纸面规划充当验证放行"
+        )
     if p08["metrics"]["silicone_contradictions"]:
         freeze_blockers.append("存在跨专业含硅用词冲突（STR-07/STR-08 导热硅脂 vs PRC-02 全面禁硅），须发 ECN 统一")
+    invalid_ratings = list(dfmea["meta"].get("invalid_rating_errors") or [])
+    if invalid_ratings:
+        freeze_blockers.append(
+            f"存在 {len(invalid_ratings)} 处非法 S/O/D 评分值（如非整数/布尔/越界）: {invalid_ratings[0]}"
+        )
+        draft_verdict = "REJECT"
     if not p01["metrics"]["coverage_detail"]["esd_explicit"]["covered"]:
         freeze_blockers.append("缺失显式 TO-56 LD ESD/HBM/IEC 61000-4-2 静电防护设计与摸底（须在 FMEA-MSR 或电气接口表补齐）")
 
@@ -1586,6 +1682,14 @@ def main() -> int:
 
     dfmea_path = Path(args.dfmea_xlsx) if args.dfmea_xlsx else DEFAULT_DFMEA_XLSX
     cascade_path = Path(args.cascade_xlsx) if args.cascade_xlsx else DEFAULT_CASCADE_XLSX
+    protected_inputs = [dfmea_path, cascade_path]
+    if args.out_md:
+        val5.ensure_distinct_paths(Path(args.out_md), protected_inputs, label="--out-md")
+    if args.out_json:
+        json_prot = list(protected_inputs)
+        if args.out_md:
+            json_prot.append(Path(args.out_md))
+        val5.ensure_distinct_paths(Path(args.out_json), json_prot, label="--out-json")
 
     self_test_res: Optional[Dict[str, Any]] = None
     if args.self_test:

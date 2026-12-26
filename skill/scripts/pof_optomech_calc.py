@@ -31,6 +31,26 @@ def load_materials(mat_path: Path = MAT_DB_PATH) -> Dict[str, Any]:
     return json.loads(mat_path.read_text(encoding="utf-8"))
 
 
+def _require_finite(val: float, name: str, *, positive: bool = False, non_negative: bool = False) -> float:
+    """Validate that a numeric engineering parameter is finite and within physical bounds.
+
+    :param val: Parameter value.
+    :param name: Diagnostic parameter name.
+    :param positive: Require val > 0.
+    :param non_negative: Require val >= 0.
+    """
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite (no NaN/Inf), got {val!r}")
+    if positive and fval <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {val!r}")
+    if non_negative and fval < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {val!r}")
+    return fval
+
+
 def calc_brittle_s1(
     span_mm: float,
     t0_c: float,
@@ -50,22 +70,64 @@ def calc_brittle_s1(
     :param glass_key: Key in optical_glasses section of optomech_pof_materials.json.
     :param G_adh_MPa: Shear modulus of flexible buffer adhesive at cold soak (MPa).
     """
+    span_mm = _require_finite(span_mm, "span_mm", positive=True)
+    t0_c = _require_finite(t0_c, "t0_c")
+    t_cold_c = _require_finite(t_cold_c, "t_cold_c")
+    bond_gap_um = _require_finite(bond_gap_um, "bond_gap_um", positive=True)
+    G_adh_MPa = _require_finite(G_adh_MPa, "G_adh_MPa", positive=True)
+
     db = load_materials()
+    if metal_key not in db["metals"]:
+        raise KeyError(f"Unknown metal_key {metal_key!r}; available: {sorted(db['metals'])}")
+    if glass_key not in db["optical_glasses"]:
+        raise KeyError(f"Unknown glass_key {glass_key!r}; available: {sorted(db['optical_glasses'])}")
     metal = db["metals"][metal_key]
     glass = db["optical_glasses"][glass_key]
 
     dT = abs(t0_c - t_cold_c)
     d_alpha_ppm = abs(metal["cte_ppm_K"] - glass["cte_ppm_K"])
+    if dT == 0.0 or d_alpha_ppm == 0.0:
+        return {
+            "check": "brittle-s1",
+            "inputs": {
+                "span_mm": span_mm,
+                "dT_K": dT,
+                "metal": metal["name"],
+                "glass": glass["name"],
+                "bond_gap_um": bond_gap_um,
+                "G_adh_MPa": G_adh_MPa,
+            },
+            "results": {
+                "free_thermal_mismatch_total_um": 0.0,
+                "free_thermal_mismatch_per_side_um": 0.0,
+                "rigid_biaxial_upper_S1_MPa": 0.0,
+                "rigid_estimated_SF": None,
+                "rigid_SF_status": "N/A (zero thermal mismatch)",
+                "flex_bond_shear_strain_pct": 0.0,
+                "flex_interface_shear_MPa": 0.0,
+                "flex_estimated_S1_max_MPa": 0.0,
+                "flex_SF": None,
+                "flex_SF_status": "N/A (zero thermal mismatch)",
+                "pass_SF_1_5": True,
+            },
+            "warning": "",
+        }
+
     dL_total_um = span_mm * 1000.0 * (d_alpha_ppm * 1e-6) * dT
     dL_side_um = dL_total_um / 2.0
 
     # Biaxial rigid-constraint upper bound (zero gap / rigid bond)
     eps_th = (d_alpha_ppm * 1e-6) * dT
     s1_rigid_upper_MPa = glass["E_MPa"] * eps_th / (1.0 - glass["nu"])
-    sf_rigid_est = glass["sigma_allow_S1_MPa"] / (0.45 * s1_rigid_upper_MPa)
+    rigid_denom = 0.45 * s1_rigid_upper_MPa
+    if not math.isfinite(eps_th) or not math.isfinite(s1_rigid_upper_MPa) or not math.isfinite(rigid_denom) or rigid_denom <= 0.0:
+        raise ValueError(
+            f"Thermal strain/stress underflowed or overflowed for dT={dT} K, d_alpha={d_alpha_ppm} ppm/K"
+        )
+    sf_rigid_est = glass["sigma_allow_S1_MPa"] / rigid_denom
 
     # Flexible buffer adhesive shear transfer (conservative stress concentration factor K_t = 35..50 for glass edge bending)
-    gamma_pct = (dL_side_um / max(bond_gap_um, 1.0)) * 100.0
+    gamma_pct = (dL_side_um / bond_gap_um) * 100.0
     tau_adh_MPa = G_adh_MPa * (gamma_pct / 100.0)
     # Conservative edge-peel/bending S1 amplification for aspect-ratio strips
     s1_flex_est_MPa = min(tau_adh_MPa * 45.0, 4.0) if gamma_pct <= 8.0 else tau_adh_MPa * 65.0
@@ -111,6 +173,12 @@ def calc_adhesive_shift(
     :param vol_shrink_sym_pct: Volumetric shrinkage (%) of low-shrinkage UV+thermal dual-cure adhesive.
     :param budget_um: Total lateral decenter optical budget (μm).
     """
+    gap_um = _require_finite(gap_um, "gap_um", non_negative=True)
+    lever_arm_mm = _require_finite(lever_arm_mm, "lever_arm_mm", positive=True)
+    vol_shrink_asym_pct = _require_finite(vol_shrink_asym_pct, "vol_shrink_asym_pct", non_negative=True)
+    vol_shrink_sym_pct = _require_finite(vol_shrink_sym_pct, "vol_shrink_sym_pct", non_negative=True)
+    budget_um = _require_finite(budget_um, "budget_um", positive=True)
+
     # Constrained thin-film Poisson amplification (~2.2x of linear shrinkage = vol/3) + capillary pull (~3.5 μm)
     k_poisson = 2.2
     eps_eff_asym = (vol_shrink_asym_pct / 3.0) * k_poisson / 100.0
@@ -164,6 +232,23 @@ def calc_anodize_fit(
     :param oxide_total_max_um: Maximum unilateral total anodizing film thickness (μm).
     :param k_tim_W_mK: Thermal conductivity of interface grease (W/(m·K)).
     """
+    nom_dia_mm = _require_finite(nom_dia_mm, "nom_dia_mm", positive=True)
+    fit_len_mm = _require_finite(fit_len_mm, "fit_len_mm", positive=True)
+    hole_mach_min_um = _require_finite(hole_mach_min_um, "hole_mach_min_um")
+    hole_mach_max_um = _require_finite(hole_mach_max_um, "hole_mach_max_um")
+    shaft_mach_min_um = _require_finite(shaft_mach_min_um, "shaft_mach_min_um")
+    shaft_mach_max_um = _require_finite(shaft_mach_max_um, "shaft_mach_max_um")
+    oxide_total_min_um = _require_finite(oxide_total_min_um, "oxide_total_min_um", non_negative=True)
+    oxide_total_max_um = _require_finite(oxide_total_max_um, "oxide_total_max_um", non_negative=True)
+    k_tim_W_mK = _require_finite(k_tim_W_mK, "k_tim_W_mK", positive=True)
+
+    if hole_mach_min_um > hole_mach_max_um:
+        raise ValueError(f"Inverted hole tolerance: min {hole_mach_min_um} > max {hole_mach_max_um}")
+    if shaft_mach_min_um > shaft_mach_max_um:
+        raise ValueError(f"Inverted shaft tolerance: min {shaft_mach_min_um} > max {shaft_mach_max_um}")
+    if oxide_total_min_um > oxide_total_max_um:
+        raise ValueError(f"Inverted oxide thickness range: min {oxide_total_min_um} > max {oxide_total_max_um}")
+
     h_mean = 0.5 * (hole_mach_min_um + hole_mach_max_um)
     h_tol = 0.5 * (hole_mach_max_um - hole_mach_min_um)
     s_mean = 0.5 * (shaft_mach_min_um + shaft_mach_max_um)
@@ -175,13 +260,25 @@ def calc_anodize_fit(
 
     c_mean = h_mean - s_mean - 2.0 * ox_dia_mean
     t_wc = h_tol + s_tol + 2.0 * ox_dia_tol
-    t_rss = math.sqrt(h_tol**2 + s_tol**2 + 2.0 * (ox_dia_tol**2))
-    ox_var_share_pct = 100.0 * (2.0 * ox_dia_tol**2) / max(t_rss**2, 1e-9)
+    t_rss = math.hypot(h_tol, s_tol, ox_dia_tol, ox_dia_tol)
+    if not (math.isfinite(c_mean) and math.isfinite(t_wc) and math.isfinite(t_rss)):
+        raise ValueError("Derived clearance stack overflowed or is non-finite")
+    ox_var_share_pct = 0.0 if t_rss == 0.0 else 100.0 * (2.0 * ((ox_dia_tol / t_rss) ** 2))
 
     radial_gap_mean_m = max(c_mean / 2.0, 2.0) * 1e-6
     area_m2 = math.pi * (nom_dia_mm * 1e-3) * (fit_len_mm * 1e-3)
-    r_th_tim = radial_gap_mean_m / (k_tim_W_mK * area_m2)
-    r_th_air = radial_gap_mean_m / (0.026 * area_m2)
+    if not math.isfinite(area_m2) or area_m2 <= 0.0:
+        raise ValueError(
+            f"Derived contact area underflowed or is invalid for dia={nom_dia_mm} mm, len={fit_len_mm} mm"
+        )
+    denom_tim = k_tim_W_mK * area_m2
+    denom_air = 0.026 * area_m2
+    if not (math.isfinite(denom_tim) and denom_tim > 0.0 and math.isfinite(denom_air) and denom_air > 0.0):
+        raise ValueError("Derived thermal resistance denominator underflowed or is non-finite")
+    r_th_tim = radial_gap_mean_m / denom_tim
+    r_th_air = radial_gap_mean_m / denom_air
+    if not (math.isfinite(r_th_tim) and math.isfinite(r_th_air)):
+        raise ValueError("Derived thermal resistance overflowed or is non-finite")
 
     return {
         "check": "anodize-fit",
@@ -214,7 +311,14 @@ def calc_thermal_bow(
     :param wd_mm: Target working distance (mm).
     :param metal_key: Key in metals section of optomech_pof_materials.json.
     """
+    span_mm = _require_finite(span_mm, "span_mm", positive=True)
+    height_mm = _require_finite(height_mm, "height_mm", positive=True)
+    dT_z_K = _require_finite(dT_z_K, "dT_z_K")
+    wd_mm = _require_finite(wd_mm, "wd_mm", non_negative=True)
+
     db = load_materials()
+    if metal_key not in db["metals"]:
+        raise KeyError(f"Unknown metal_key {metal_key!r}; available: {sorted(db['metals'])}")
     metal = db["metals"][metal_key]
     kappa_per_mm = (metal["cte_ppm_K"] * 1e-6) * dT_z_K / height_mm
     tilt_mrad = kappa_per_mm * span_mm * 1000.0
@@ -231,7 +335,7 @@ def calc_thermal_bow(
 
 
 def run_self_test() -> int:
-    """Verify all 4 PoF calculators against DEMO-LLP-V1 reference design parameters."""
+    """Verify all 4 PoF calculators plus zero-dT and invalid-input negative gates."""
     r1 = calc_brittle_s1(span_mm=23.0, t0_c=25.0, t_cold_c=-40.0, bond_gap_um=250.0)
     r2 = calc_adhesive_shift(gap_um=225.0, lever_arm_mm=8.0)
     r3 = calc_anodize_fit(11.0, 15.0, 24.0, 42.0, -16.0, -5.0, 8.0, 14.0)
@@ -240,7 +344,27 @@ def run_self_test() -> int:
     assert r2["symmetric_dual_cure"]["decenter_um"] < 2.0, r2
     assert r3["clearance_um"]["zero_interference_WC"] is True, r3
     assert r4["results"]["tilt_Y_mrad"] > 0.0, r4
-    print(json.dumps({"self_test": "PASS", "brittle_s1": r1["results"], "adhesive_shift": r2["symmetric_dual_cure"], "anodize_fit": r3["clearance_um"], "thermal_bow": r4["results"]}, ensure_ascii=False, indent=2))
+
+    # Edge case: dT == 0 must not raise ZeroDivisionError and must mark SF as N/A
+    r1_zero = calc_brittle_s1(span_mm=23.0, t0_c=25.0, t_cold_c=25.0, bond_gap_um=250.0)
+    assert r1_zero["results"]["free_thermal_mismatch_total_um"] == 0.0
+    assert r1_zero["results"]["flex_SF"] is None and r1_zero["results"]["pass_SF_1_5"] is True
+
+    # Negative tests: inverted tolerances, zero bond gap, NaN
+    for fn, label in [
+        (lambda: calc_anodize_fit(10, 10, 20, -10, 0, 0, 0, 0), "inverted hole tol"),
+        (lambda: calc_anodize_fit(10, 10, 0, 10, 5, -5, 0, 0), "inverted shaft tol"),
+        (lambda: calc_anodize_fit(10, 10, 0, 10, -5, 0, 10, 5), "inverted oxide range"),
+        (lambda: calc_brittle_s1(23.0, 25.0, -40.0, 0.0), "zero bond gap"),
+        (lambda: calc_thermal_bow(float("nan"), 10.0, 2.0), "NaN span"),
+    ]:
+        try:
+            fn()
+            raise AssertionError(f"Expected ValueError for {label}")
+        except ValueError:
+            pass
+
+    print(json.dumps({"self_test": "PASS", "brittle_s1": r1["results"], "adhesive_shift": r2["symmetric_dual_cure"], "anodize_fit": r3["clearance_um"], "thermal_bow": r4["results"], "zero_dT_ok": True, "negative_gates": 5}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -282,14 +406,18 @@ def main() -> int:
     args = parser.parse_args()
     if args.cmd in (None, "self-test"):
         return run_self_test()
-    if args.cmd == "brittle-s1":
-        res = calc_brittle_s1(args.span_mm, args.t0, args.t_cold, args.gap_um, args.metal, args.glass, args.g_adh)
-    elif args.cmd == "adhesive-shift":
-        res = calc_adhesive_shift(args.gap_um, args.lever_mm, budget_um=args.budget_um)
-    elif args.cmd == "anodize-fit":
-        res = calc_anodize_fit(args.dia_mm, args.len_mm, args.h_min, args.h_max, args.s_min, args.s_max, args.ox_min, args.ox_max)
-    else:
-        res = calc_thermal_bow(args.span_mm, args.height_mm, args.dt_z, args.wd_mm)
+    try:
+        if args.cmd == "brittle-s1":
+            res = calc_brittle_s1(args.span_mm, args.t0, args.t_cold, args.gap_um, args.metal, args.glass, args.g_adh)
+        elif args.cmd == "adhesive-shift":
+            res = calc_adhesive_shift(args.gap_um, args.lever_mm, budget_um=args.budget_um)
+        elif args.cmd == "anodize-fit":
+            res = calc_anodize_fit(args.dia_mm, args.len_mm, args.h_min, args.h_max, args.s_min, args.s_max, args.ox_min, args.ox_max)
+        else:
+            res = calc_thermal_bow(args.span_mm, args.height_mm, args.dt_z, args.wd_mm)
+    except (ValueError, KeyError, OverflowError, ZeroDivisionError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 

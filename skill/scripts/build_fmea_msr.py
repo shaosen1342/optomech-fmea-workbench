@@ -868,6 +868,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.self_test:
         results["self_test"] = run_self_test(lib_path)
     if args.out:
+        lib_dir_str = str(Path(__file__).resolve().parent)
+        if lib_dir_str not in sys.path:
+            sys.path.insert(0, lib_dir_str)
+        import validate_dfmea_5th as val5
+
+        val5.ensure_distinct_paths(Path(args.out), [lib_path], label="--out")
+        if args.archive:
+            val5.ensure_distinct_paths(Path(args.archive), [lib_path, Path(args.out)], label="--archive")
         results["build"] = build_msr_workbook(
             lib_path,
             Path(args.out),

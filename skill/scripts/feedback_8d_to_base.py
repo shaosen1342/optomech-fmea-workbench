@@ -578,6 +578,8 @@ def build_revision_proposal(
     rec_test = str(report["recommended_test"]).strip()
 
     old_s, old_o, old_d = int(rt["s"]), int(rt["o"]), int(rt["d"])
+    old_opt_s = rt.get("opt_s", old_s)
+    old_opt_s_val = int(old_opt_s) if old_opt_s not in (None, "") else old_s
     old_ap = str(rt["ap"])
     old_ft = str(rt["filter_type"])
 
@@ -593,7 +595,7 @@ def build_revision_proposal(
         rt["opt_s"] = new_s
         proposed["severity_inherited_to_pfmea"] = new_s
         diff_fields["s"] = {"before": old_s, "after": new_s, "reason": f"8D 实测严重度 S={field_s} 严于原母版"}
-        diff_fields["opt_s"] = {"before": int(rt.get("opt_s", old_s)), "after": new_s, "reason": "遵循3.9.1条同步维持 opt_S == S"}
+        diff_fields["opt_s"] = {"before": old_opt_s_val, "after": new_s, "reason": "遵循3.9.1条同步维持 opt_S == S"}
 
     if blind_spot_type == "O_UNDERESTIMATED":
         # Calibrate elevated initial O (bump at least +2, floor at 7 for field recurrence, capped at 10)
@@ -871,6 +873,16 @@ def run_self_test() -> int:
     assert d_bundle["proposals"][0]["proposed_template"]["row_template"]["d"] >= 7
     assert d_bundle["summary"]["all_proposals_5th_ed_valid"] is True
 
+    # Verify patch_diff.opt_s records real before->after when S escalates (P2-02)
+    s_esc_case = copy.deepcopy(d_under_case)
+    s_esc_case["report_id"] = "8D-2026-100"
+    s_esc_case["matched_base_id"] = "BASE-SYS-01"
+    s_esc_case["field_severity_S"] = 8
+    s_esc_bundle = process_8d_reports([s_esc_case], DEFAULT_LIB_PATH)
+    s_diff = s_esc_bundle["proposals"][0]["patch_diff"]
+    assert s_diff["s"]["before"] == 7 and s_diff["s"]["after"] == 8, s_diff
+    assert s_diff["opt_s"]["before"] == 7 and s_diff["opt_s"]["after"] == 8, s_diff
+
     # Write selftest deliverables to v4_selftest/
     DEFAULT_SELFTEST_OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
     DEFAULT_SELFTEST_OUT_JSON.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -921,8 +933,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("ERROR: --input-8d is required unless --self-test is specified", file=sys.stderr)
         return 2
 
-    reports = load_8d_input(Path(args.input_8d))
-    bundle = process_8d_reports(reports, Path(args.library))
+    lib_path = Path(args.library)
+    in_path = Path(args.input_8d)
+    protected = [lib_path, in_path]
+    if args.out_json:
+        val5.ensure_distinct_paths(Path(args.out_json), protected, label="--out-json")
+    if args.out_md:
+        md_protected = list(protected)
+        if args.out_json:
+            md_protected.append(Path(args.out_json))
+        val5.ensure_distinct_paths(Path(args.out_md), md_protected, label="--out-md")
+
+    reports = load_8d_input(in_path)
+    bundle = process_8d_reports(reports, lib_path)
 
     if args.out_json:
         out_j = Path(args.out_json)

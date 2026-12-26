@@ -15,16 +15,56 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import validate_dfmea_5th as val5  # noqa: E402
 
-def _index_instances(report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Index model instances by normalized MeshName.
+
+def _instance_identity_token(inst: Dict[str, Any]) -> str | None:
+    """Return explicit stable instance identity if present on an instance record.
+
+    :param inst: Instance dictionary from step-document-reader report.json.
+    """
+    for field in ("instanceId", "assemblyPath", "id", "node"):
+        val = inst.get(field)
+        if val not in (None, ""):
+            return str(val)
+    return None
+
+
+def _index_instances(
+    report: Dict[str, Any], multi_names: set[str] | None = None
+) -> Dict[str, Dict[str, Any]]:
+    """Index model instances by stable identity across versions without hiding replacements.
+
+    Prefers explicit instanceId/assemblyPath/id/node whenever present (even when MeshName
+    is unique), falling back to MeshName only when no stable identity exists and the name
+    is unique across both snapshots.
 
     :param report: Parsed report.json dictionary from step-document-reader.
+    :param multi_names: Optional set of MeshNames requiring disambiguation across both versions.
     """
+    instances = list(report.get("model", {}).get("instances", []))
+    name_counts: Dict[str, int] = {}
+    for inst in instances:
+        mname = str(inst.get("MeshName") or inst.get("node") or "unknown")
+        name_counts[mname] = name_counts.get(mname, 0) + 1
+    need_disambig = {n for n, c in name_counts.items() if c > 1} | (multi_names or set())
+
     out: Dict[str, Dict[str, Any]] = {}
-    for inst in report.get("model", {}).get("instances", []):
-        name = str(inst.get("MeshName") or inst.get("node") or "unknown")
-        out[name] = inst
+    for inst in instances:
+        mname = str(inst.get("MeshName") or inst.get("node") or "unknown")
+        explicit_id = _instance_identity_token(inst)
+        if explicit_id is not None:
+            key = f"ID:{explicit_id}"
+        elif mname not in need_disambig:
+            key = mname
+        else:
+            raise ValueError(f"Ambiguous duplicate instance MeshName {mname!r} without instanceId/node")
+        if key in out:
+            raise ValueError(f"Duplicate assembly instance key {key!r} cannot be matched unambiguously")
+        out[key] = inst
     return out
 
 
@@ -34,8 +74,15 @@ def diff_step_reports(old_rep: Dict[str, Any], new_rep: Dict[str, Any]) -> Dict[
     :param old_rep: Baseline version report.json dictionary.
     :param new_rep: Revised version report.json dictionary.
     """
-    old_map = _index_instances(old_rep)
-    new_map = _index_instances(new_rep)
+    multi_names: set[str] = set()
+    for rep in (old_rep, new_rep):
+        counts: Dict[str, int] = {}
+        for inst in rep.get("model", {}).get("instances", []):
+            mname = str(inst.get("MeshName") or inst.get("node") or "unknown")
+            counts[mname] = counts.get(mname, 0) + 1
+        multi_names.update(n for n, c in counts.items() if c > 1)
+    old_map = _index_instances(old_rep, multi_names)
+    new_map = _index_instances(new_rep, multi_names)
     all_parts = sorted(set(old_map) | set(new_map))
 
     change_points: List[Dict[str, Any]] = []
@@ -43,9 +90,11 @@ def diff_step_reports(old_rep: Dict[str, Any], new_rep: Dict[str, Any]) -> Dict[
 
     for pname in all_parts:
         if pname not in old_map:
+            disp_name = str(new_map[pname].get("MeshName") or pname)
             change_points.append({
                 "cp_id": f"DRBFM-CP-{cp_idx:02d}",
-                "part": pname,
+                "part": disp_name,
+                "instance_key": pname,
                 "change_type": "ADDED_PART",
                 "geometry_deltas": [f"新增零件，外形 {new_map[pname].get('extentMm')} mm"],
                 "gd3_review_questions": [
@@ -58,9 +107,11 @@ def diff_step_reports(old_rep: Dict[str, Any], new_rep: Dict[str, Any]) -> Dict[
             continue
 
         if pname not in new_map:
+            disp_name = str(old_map[pname].get("MeshName") or pname)
             change_points.append({
                 "cp_id": f"DRBFM-CP-{cp_idx:02d}",
-                "part": pname,
+                "part": disp_name,
+                "instance_key": pname,
                 "change_type": "REMOVED_PART",
                 "geometry_deltas": [f"移除既有零件（原体积 {round(old_map[pname].get('volumeMm3', 0.0), 2)} mm³）"],
                 "gd3_review_questions": [
@@ -72,7 +123,11 @@ def diff_step_reports(old_rep: Dict[str, Any], new_rep: Dict[str, Any]) -> Dict[
             continue
 
         o, n = old_map[pname], new_map[pname]
+        old_mname = str(o.get("MeshName") or o.get("node") or pname)
+        new_mname = str(n.get("MeshName") or n.get("node") or pname)
         deltas: List[str] = []
+        if old_mname != new_mname:
+            deltas.append(f"零件名称变更（同实例 {pname}）: {old_mname} -> {new_mname}")
 
         o_ext = [round(float(x), 3) for x in o.get("extentMm", [0, 0, 0])]
         n_ext = [round(float(x), 3) for x in n.get("extentMm", [0, 0, 0])]
@@ -149,7 +204,18 @@ def run_self_test(sample_report_path: Path) -> int:
 
     res = diff_step_reports(base_rep, rev_rep)
     assert res["change_point_count"] == 3, res
-    print(json.dumps({"self_test": "PASS", "drbfm_diff": res}, ensure_ascii=False, indent=2))
+
+    # Duplicate MeshName regression check (P1-01)
+    dup_old = {"model": {"instances": [
+        {"MeshName": "支架", "node": "A", "volumeMm3": 10.0, "extentMm": [1, 1, 1], "brep": {"faceCount": 6, "cylindricalDiametersMm": []}},
+        {"MeshName": "支架", "node": "B", "volumeMm3": 10.0, "extentMm": [1, 1, 1], "brep": {"faceCount": 6, "cylindricalDiametersMm": []}},
+    ]}}
+    dup_new = copy.deepcopy(dup_old)
+    dup_new["model"]["instances"][0]["volumeMm3"] = 11.0
+    dup_res = diff_step_reports(dup_old, dup_new)
+    assert dup_res["total_parts_checked"] == 2 and dup_res["change_point_count"] == 1, dup_res
+
+    print(json.dumps({"self_test": "PASS", "drbfm_diff": res, "duplicate_instance_check": "PASS"}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -166,8 +232,13 @@ def main() -> int:
     if not (args.old_report and args.new_report):
         parser.error("Provide --old-report and --new-report, or --self-test <report.json>")
 
-    old_rep = json.loads(Path(args.old_report).read_text(encoding="utf-8"))
-    new_rep = json.loads(Path(args.new_report).read_text(encoding="utf-8"))
+    old_path = Path(args.old_report)
+    new_path = Path(args.new_report)
+    if args.out:
+        val5.ensure_distinct_paths(Path(args.out), [old_path, new_path], label="--out")
+
+    old_rep = json.loads(old_path.read_text(encoding="utf-8"))
+    new_rep = json.loads(new_path.read_text(encoding="utf-8"))
     res = diff_step_reports(old_rep, new_rep)
     if args.out:
         out_p = Path(args.out)

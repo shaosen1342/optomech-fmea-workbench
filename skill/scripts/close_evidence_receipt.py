@@ -75,17 +75,7 @@ def ap_excel_formula(s_col: str, o_col: str, d_col: str, row_idx: int) -> str:
     :param d_col: Column letter for Detection D (1-10).
     :param row_idx: 1-based worksheet row index.
     """
-    s_ref, o_ref, d_ref = f"{s_col}{row_idx}", f"{o_col}{row_idx}", f"{d_col}{row_idx}"
-    return (
-        f'=IF(OR({s_ref}="",{o_ref}="",{d_ref}=""),"",'
-        f'IF({s_ref}>=9,IF({o_ref}>=6,"H",IF({o_ref}>=4,IF({d_ref}>=2,"H","M"),'
-        f'IF({o_ref}>=2,IF({d_ref}>=7,"H",IF({d_ref}>=5,"M","L")),"L"))),'
-        f'IF({s_ref}>=7,IF({o_ref}>=8,"H",IF({o_ref}>=6,IF({d_ref}>=2,"H","M"),'
-        f'IF({o_ref}>=4,IF({d_ref}>=7,"H","M"),IF({o_ref}>=2,IF({d_ref}>=5,"M","L"),"L")))),'
-        f'IF({s_ref}>=4,IF({o_ref}>=8,IF({d_ref}>=5,"H","M"),IF({o_ref}>=6,IF({d_ref}>=2,"M","L"),'
-        f'IF({o_ref}>=4,IF({d_ref}>=7,"M","L"),"L"))),'
-        f'IF({s_ref}>=2,IF({o_ref}>=8,IF({d_ref}>=5,"M","L"),"L"),"L")))))'
-    )
+    return val5.ap_excel_formula(s_col, o_col, d_col, row_idx)
 
 
 def validate_close_date(close_date: str) -> str:
@@ -106,9 +96,7 @@ def validate_rating(value: int, label: str) -> int:
     :param value: Rating value to validate.
     :param label: Diagnostic label such as 'new_o' or 'new_d'.
     """
-    if not isinstance(value, int) or isinstance(value, bool) or not (1 <= value <= 10):
-        raise ValueError(f"{label} must be an integer in 1..10, got {value!r}")
-    return value
+    return val5.parse_rating_1_10(value, label)
 
 
 def ensure_distinct_output(src_path: Path, out_path: Path) -> None:
@@ -117,10 +105,7 @@ def ensure_distinct_output(src_path: Path, out_path: Path) -> None:
     :param src_path: Input DFMEA .xlsx path.
     :param out_path: Output DFMEA .xlsx path.
     """
-    src_norm = os.path.normcase(str(src_path.resolve()))
-    out_norm = os.path.normcase(str(out_path.resolve()))
-    if src_norm == out_norm:
-        raise ValueError(f"Refusing in-place overwrite of source workbook: {src_path}")
+    val5.ensure_distinct_paths(out_path, [src_path], label="output workbook")
 
 
 def locate_target_row(wb: Workbook, ws: Worksheet, row_id: str) -> int:
@@ -188,6 +173,21 @@ def normalize_workbook_views(wb: Workbook) -> None:
             sv.showGridLines = True
 
 
+def _validate_pending_schema(payload: Any, pending_path: Path) -> Dict[str, Any]:
+    """Strictly validate pending_updates.json schema including closed_evidence_receipts type.
+
+    :param payload: Parsed JSON object from pending_updates.json.
+    :param pending_path: Path for error diagnostics.
+    """
+    if not isinstance(payload, dict) or payload.get("schema") != 1 or not isinstance(payload.get("items"), list):
+        raise ValueError(f"Existing pending_updates.json has invalid schema: {pending_path}")
+    if "closed_evidence_receipts" in payload and not isinstance(payload["closed_evidence_receipts"], list):
+        raise ValueError(
+            f"Existing pending_updates.json 'closed_evidence_receipts' must be a list: {pending_path}"
+        )
+    return payload
+
+
 def update_pending_updates_audit(
     pending_path: Path,
     out_xlsx: Path,
@@ -205,11 +205,9 @@ def update_pending_updates_audit(
     now_iso = datetime.now(tz_cn).isoformat(timespec="seconds")
 
     if pending_path.is_file():
-        payload = json.loads(pending_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(payload, dict) or payload.get("schema") != 1 or not isinstance(payload.get("items"), list):
-            raise ValueError(f"Existing pending_updates.json has invalid schema: {pending_path}")
+        payload = _validate_pending_schema(json.loads(pending_path.read_text(encoding="utf-8-sig")), pending_path)
     else:
-        payload = {"schema": 1, "updated_at": now_iso, "source_ref": "", "items": []}
+        payload = {"schema": 1, "updated_at": now_iso, "source_ref": "", "items": [], "closed_evidence_receipts": []}
 
     payload["updated_at"] = now_iso
     payload["source_ref"] = f"{out_xlsx.name}@sha256:{out_sha256}"
@@ -250,7 +248,18 @@ def update_pending_updates_audit(
         payload["closed_evidence_receipts"] = receipts
 
     pending_path.parent.mkdir(parents=True, exist_ok=True)
-    pending_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_fd, tmp_name = _tf.mkstemp(prefix=".tmp_pending_", suffix=".json", dir=str(pending_path.parent))
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.replace(tmp_name, pending_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     return payload
 
 
@@ -283,6 +292,10 @@ def close_evidence_receipt(
         raise FileNotFoundError(f"Source DFMEA workbook not found: {dfmea_xlsx}")
     ensure_distinct_output(dfmea_xlsx, out_xlsx)
 
+    target_pending = pending_json if pending_json is not None else (out_xlsx.parent / ".project" / "pending_updates.json")
+    val5.ensure_distinct_paths(out_xlsx, [dfmea_xlsx, evidence_file, target_pending], label="output workbook")
+    val5.ensure_distinct_paths(target_pending, [dfmea_xlsx, evidence_file], label="pending_updates.json")
+
     ev_doc_clean = evidence_doc.strip()
     if not ev_doc_clean:
         raise ValueError("evidence_doc must be a non-empty document ID or report title")
@@ -291,6 +304,10 @@ def close_evidence_receipt(
     clean_date = validate_close_date(close_date)
     o_val = validate_rating(new_o, "new_o")
     d_val = validate_rating(new_d, "new_d")
+
+    # Pre-validate existing pending_updates.json schema before any write/publish
+    if target_pending.is_file():
+        _validate_pending_schema(json.loads(target_pending.read_text(encoding="utf-8-sig")), target_pending)
 
     wb = openpyxl.load_workbook(dfmea_xlsx, data_only=False)
     if "DFMEA表格" not in wb.sheetnames:
@@ -303,7 +320,9 @@ def close_evidence_receipt(
     raw_o = ws.cell(row_idx, 12).value
     raw_d = ws.cell(row_idx, 14).value
     try:
-        init_s, init_o, init_d = int(raw_s), int(raw_o), int(raw_d)
+        init_s = val5.parse_rating_1_10(raw_s, "init_s")
+        init_o = val5.parse_rating_1_10(raw_o, "init_o")
+        init_d = val5.parse_rating_1_10(raw_d, "init_d")
     except Exception as exc:
         raise ValueError(f"Row {row_idx} ({row_id}) has invalid initial S/O/D: ({raw_s!r}, {raw_o!r}, {raw_d!r})") from exc
 
@@ -336,7 +355,7 @@ def close_evidence_receipt(
         f"SHA-256: {ev_sha256} | 大小: {ev_size} B | 闭环日期: {clean_date}]"
     )
 
-    # Write closure columns while protecting integer formats and native Column AA formula
+    # Write closure columns while protecting integer formats and rebuilding canonical Col AA formula
     ws.cell(row_idx, 21, value="完成").number_format = "General"
     ws.cell(row_idx, 22, value=evidence_text).number_format = "General"
     ws.cell(row_idx, 23, value=clean_date).number_format = "@"
@@ -350,68 +369,99 @@ def close_evidence_receipt(
         ws.cell(row_idx, col_idx).number_format = "0"
 
     aa_cell = ws.cell(row_idx, 27)
-    aa_existing = str(aa_cell.value or "")
-    if not aa_existing.startswith("=IF("):
-        aa_cell.value = ap_excel_formula("X", "Y", "Z", row_idx)
+    aa_cell.value = ap_excel_formula("X", "Y", "Z", row_idx)
     aa_cell.number_format = "General"
 
     normalize_workbook_views(wb)
 
+    # Save to same-directory temp file, audit it, and publish atomically ONLY after 0 errors
     out_xlsx.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(out_xlsx)
+    tmp_fd, tmp_name = _tf.mkstemp(prefix=".tmp_dfmea_close_", suffix=".xlsx", dir=str(out_xlsx.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    backup_bytes: Optional[bytes] = None
+    had_existing_out = out_xlsx.exists()
+    try:
+        wb.save(tmp_path)
+        errs, warns, extracted_rows, has_4_sheets = val5.audit_xlsx(tmp_path, allowed_owners=allowed_owners)
+        scorecard = val5.compute_scorecard(extracted_rows, errs, warns, has_4_sheets)
+        if errs:
+            raise RuntimeError(
+                f"Post-closure validate_dfmea_5th audit FAILED with {len(errs)} errors: {errs[:10]}"
+            )
 
-    # Mandatory post-save validation via validate_dfmea_5th.py
-    errs, warns, extracted_rows, has_4_sheets = val5.audit_xlsx(out_xlsx, allowed_owners=allowed_owners)
-    scorecard = val5.compute_scorecard(extracted_rows, errs, warns, has_4_sheets)
-    if errs:
-        raise RuntimeError(
-            f"Post-closure validate_dfmea_5th audit FAILED with {len(errs)} errors: {errs[:10]}"
-        )
+        out_sha256, out_size = compute_file_sha256(tmp_path)
+        owner_name = str(ws.cell(row_idx, 19).value or "").strip()
 
-    out_sha256, out_size = compute_file_sha256(out_xlsx)
-    owner_name = str(ws.cell(row_idx, 19).value or "").strip()
+        receipt_record: Dict[str, Any] = {
+            "row_id": row_id,
+            "excel_row": row_idx,
+            "owner_name": owner_name,
+            "source_workbook": str(dfmea_xlsx),
+            "output_workbook": str(out_xlsx),
+            "output_workbook_sha256": out_sha256,
+            "output_workbook_size_bytes": out_size,
+            "evidence_doc": ev_doc_clean,
+            "evidence_file": str(evidence_file.resolve()),
+            "evidence_sha256": ev_sha256,
+            "evidence_size_bytes": ev_size,
+            "close_date": clean_date,
+            "initial": {"s": init_s, "o": init_o, "d": init_d, "ap": init_ap},
+            "before": before_snapshot,
+            "after": {
+                "status": "完成",
+                "opt_s": opt_s,
+                "opt_o": o_val,
+                "opt_d": d_val,
+                "opt_ap": new_ap,
+                "severity_invariant_3_9_1": opt_s == init_s,
+                "col_aa_formula_preserved": val5.is_valid_ap_formula(aa_cell.value, "X", "Y", "Z", row_idx),
+            },
+            "validation": {
+                "errors": len(errs),
+                "warnings": len(warns),
+                "scorecard": scorecard,
+            },
+        }
 
-    receipt_record: Dict[str, Any] = {
-        "row_id": row_id,
-        "excel_row": row_idx,
-        "owner_name": owner_name,
-        "source_workbook": str(dfmea_xlsx),
-        "output_workbook": str(out_xlsx),
-        "output_workbook_sha256": out_sha256,
-        "output_workbook_size_bytes": out_size,
-        "evidence_doc": ev_doc_clean,
-        "evidence_file": str(evidence_file.resolve()),
-        "evidence_sha256": ev_sha256,
-        "evidence_size_bytes": ev_size,
-        "close_date": clean_date,
-        "initial": {"s": init_s, "o": init_o, "d": init_d, "ap": init_ap},
-        "before": before_snapshot,
-        "after": {
-            "status": "完成",
-            "opt_s": opt_s,
-            "opt_o": o_val,
-            "opt_d": d_val,
-            "opt_ap": new_ap,
-            "severity_invariant_3_9_1": opt_s == init_s,
-            "col_aa_formula_preserved": str(aa_cell.value or "").startswith("=IF("),
-        },
-        "validation": {
-            "errors": len(errs),
-            "warnings": len(warns),
-            "scorecard": scorecard,
-        },
-    }
+        if had_existing_out:
+            backup_bytes = out_xlsx.read_bytes()
+        os.replace(tmp_path, out_xlsx)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
-    target_pending = pending_json if pending_json is not None else (out_xlsx.parent / ".project" / "pending_updates.json")
-    update_pending_updates_audit(target_pending, out_xlsx, out_sha256, receipt_record)
+    try:
+        update_pending_updates_audit(target_pending, out_xlsx, out_sha256, receipt_record)
+    except Exception as exc:
+        if had_existing_out and backup_bytes is not None:
+            out_xlsx.write_bytes(backup_bytes)
+        elif not had_existing_out and out_xlsx.exists():
+            try:
+                out_xlsx.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(f"Audit ledger sync failed; rolled back output workbook {out_xlsx}: {exc}") from exc
+
     receipt_record["pending_updates_json"] = str(target_pending)
     return receipt_record
 
 
-def run_self_test() -> int:
-    """Run end-to-end T2.2 self-test closing STR-09 using real disk evidence and asserting hard gates."""
-    src_xlsx = DEFAULT_SELFTEST_XLSX
-    ev_file = DEFAULT_SELFTEST_EVIDENCE
+def run_self_test(
+    dfmea_xlsx: Optional[Path] = None,
+    evidence_file: Optional[Path] = None,
+) -> int:
+    """Run end-to-end T2.2 self-test closing STR-09 using real disk evidence and asserting hard gates.
+
+    :param dfmea_xlsx: Optional source DFMEA .xlsx fixture path (defaults to repo example).
+    :param evidence_file: Optional real non-empty evidence file path (defaults to repo example).
+    """
+    src_xlsx = dfmea_xlsx if dfmea_xlsx is not None else DEFAULT_SELFTEST_XLSX
+    ev_file = evidence_file if evidence_file is not None else DEFAULT_SELFTEST_EVIDENCE
     out_xlsx = DEFAULT_SELFTEST_OUT
     pending_path = DEFAULT_SELFTEST_PENDING
 
@@ -555,7 +605,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     """
     args = parse_args(argv)
     if args.self_test:
-        return run_self_test()
+        src_p = Path(args.dfmea_xlsx) if args.dfmea_xlsx else DEFAULT_SELFTEST_XLSX
+        ev_p = Path(args.evidence_file) if args.evidence_file else DEFAULT_SELFTEST_EVIDENCE
+        missing_fix = [str(p) for p in (src_p, ev_p) if not p.is_file()]
+        if missing_fix:
+            print(
+                f"ERROR: --self-test requires external fixtures ({missing_fix}). "
+                "When skill/ is installed standalone without parent examples/, pass --dfmea-xlsx and --evidence-file.",
+                file=sys.stderr,
+            )
+            return 2
+        return run_self_test(src_p, ev_p)
 
     required = {
         "--dfmea-xlsx": args.dfmea_xlsx,

@@ -797,6 +797,7 @@ def detect_3d_2d_conflicts(
 
     conflict_alerts: List[Dict[str, Any]] = []
     matched_dims: List[Dict[str, Any]] = []
+    ambiguous_dims: List[Dict[str, Any]] = []
     alert_idx = 1
 
     for dim in parsed_2d.get("gbt_1182_1800", {}).get("fits_and_dims", []):
@@ -818,29 +819,118 @@ def detect_3d_2d_conflicts(
         if kind == "diameter" and dim.get("nominal_mm") is not None:
             d2d = float(dim["nominal_mm"])
             step_cyls = sorted(float(x) for x in step_inst.get("brep", {}).get("cylindricalDiametersMm", []))
-            if not step_cyls:
-                continue
-
-            exact_hits = [d3 for d3 in step_cyls if abs(d2d - d3) <= 0.005]
-            if exact_hits:
-                note = "3D 标称圆柱直径与 2D 图纸一致"
-                if "H7/g6" in str(dim.get("fit_or_tol", "")) or "H7" in str(dim.get("fit_or_tol", "")):
-                    note += "（2D 已补齐公差带，机加须扣减氧化膜厚补偿）"
-                matched_dims.append(
-                    {
-                        "part": part_2d,
-                        "dim_2d": dim["raw"],
-                        "step_diameter_mm": exact_hits[0],
-                        "status": "MATCHED_NOMINAL",
-                        "note": note,
-                    }
-                )
-                continue
-
-            # Determine reference 3D diameter (explicit reference in 2D text, or nearest STEP cylinder)
             ref_mm = dim.get("ref_step_mm")
-            if ref_mm is not None and any(abs(d3 - ref_mm) <= 0.01 for d3 in step_cyls):
-                nearest_3d = min(step_cyls, key=lambda d3: abs(d3 - ref_mm))
+            if not step_cyls:
+                if ref_mm is not None:
+                    conflict_alerts.append(
+                        {
+                            "alert_id": f"CONF-{alert_idx:02d}",
+                            "severity": "HIGH",
+                            "conflict_type": "STEP_ANCHOR_NOT_FOUND",
+                            "part": part_2d,
+                            "dim_2d_raw": dim["raw"],
+                            "dim_2d_mm": d2d,
+                            "step_nearest_mm": None,
+                            "ref_step_mm": float(ref_mm),
+                            "delta_mm": None,
+                            "delta_um": None,
+                            "step_all_cylinders_mm": [],
+                            "source_line": f"{dim['source']}:L{dim['line']}",
+                            "related_dfmea_rows": _find_related_dfmea_rows(part_2d, f"{float(ref_mm):.1f}", dfmea_rows),
+                            "message": f"🟠 显式锚点缺失：{part_2d} 2D 引用 φ{float(ref_mm):.2f} mm，但 STEP 无任何圆柱特征！",
+                            "action_required": f"核对 {part_2d} 特征 ID 与 STEP 升版状态。",
+                        }
+                    )
+                    alert_idx += 1
+                continue
+
+            # Check explicit STEP reference anchor FIRST so unrelated same-diameter cylinders never mask drift
+            anchored_3d: Optional[float] = None
+            if ref_mm is not None:
+                ref_hits = [d3 for d3 in step_cyls if abs(d3 - float(ref_mm)) <= 0.01]
+                if not ref_hits:
+                    conflict_alerts.append(
+                        {
+                            "alert_id": f"CONF-{alert_idx:02d}",
+                            "severity": "HIGH",
+                            "conflict_type": "STEP_ANCHOR_NOT_FOUND",
+                            "part": part_2d,
+                            "dim_2d_raw": dim["raw"],
+                            "dim_2d_mm": d2d,
+                            "step_nearest_mm": None,
+                            "ref_step_mm": float(ref_mm),
+                            "delta_mm": None,
+                            "delta_um": None,
+                            "step_all_cylinders_mm": step_cyls,
+                            "source_line": f"{dim['source']}:L{dim['line']}",
+                            "related_dfmea_rows": _find_related_dfmea_rows(part_2d, f"{float(ref_mm):.1f}", dfmea_rows),
+                            "message": (
+                                f"🟠 显式锚点缺失：{part_2d} 2D 图纸引用 STEP 基准直径 φ{float(ref_mm):.2f} mm，"
+                                f"但当前 STEP 圆柱列表 {step_cyls} 中未找到对应特征，禁止静默回退！"
+                            ),
+                            "action_required": f"核对 {part_2d} 特征 ID 与 STEP 升版状态。",
+                        }
+                    )
+                    alert_idx += 1
+                    continue
+                if len(ref_hits) > 1:
+                    ambiguous_dims.append(
+                        {
+                            "part": part_2d,
+                            "dim_2d": dim["raw"],
+                            "ref_step_mm": float(ref_mm),
+                            "step_diameter_mm": ref_hits,
+                            "status": "AMBIGUOUS_MULTIPLE_ANCHOR_CANDIDATES",
+                            "note": "同零件存在多个落在显式锚点容差内的候选圆柱，须补齐特征ID确认",
+                        }
+                    )
+                    continue
+                anchored_3d = ref_hits[0]
+                if abs(d2d - anchored_3d) <= 0.005:
+                    note = "3D 显式锚定圆柱直径与 2D 图纸一致"
+                    if "H7/g6" in str(dim.get("fit_or_tol", "")) or "H7" in str(dim.get("fit_or_tol", "")):
+                        note += "（2D 已补齐公差带，机加须扣减氧化膜厚补偿）"
+                    matched_dims.append(
+                        {
+                            "part": part_2d,
+                            "dim_2d": dim["raw"],
+                            "step_diameter_mm": anchored_3d,
+                            "status": "MATCHED_ANCHORED_NOMINAL",
+                            "note": note,
+                        }
+                    )
+                    continue
+            else:
+                exact_hits = [d3 for d3 in step_cyls if abs(d2d - d3) <= 0.005]
+                if len(exact_hits) == 1:
+                    note = "3D 标称圆柱直径与 2D 图纸一致"
+                    if "H7/g6" in str(dim.get("fit_or_tol", "")) or "H7" in str(dim.get("fit_or_tol", "")):
+                        note += "（2D 已补齐公差带，机加须扣减氧化膜厚补偿）"
+                    matched_dims.append(
+                        {
+                            "part": part_2d,
+                            "dim_2d": dim["raw"],
+                            "step_diameter_mm": exact_hits[0],
+                            "status": "MATCHED_NOMINAL",
+                            "note": note,
+                        }
+                    )
+                    continue
+                if len(exact_hits) > 1:
+                    ambiguous_dims.append(
+                        {
+                            "part": part_2d,
+                            "dim_2d": dim["raw"],
+                            "step_diameter_mm": exact_hits,
+                            "status": "AMBIGUOUS_MULTIPLE_CANDIDATES",
+                            "note": "同零件存在多个相同标称直径圆柱，须补齐特征ID或显式锚点确认",
+                        }
+                    )
+                    continue
+
+            # Determine comparison 3D diameter (explicit reference anchor if matched, else nearest STEP cylinder)
+            if anchored_3d is not None:
+                nearest_3d = anchored_3d
             else:
                 nearest_3d = min(step_cyls, key=lambda d3: abs(d2d - d3))
 
@@ -914,8 +1004,10 @@ def detect_3d_2d_conflicts(
     return {
         "conflict_count": len(conflict_alerts),
         "matched_count": len(matched_dims),
+        "ambiguous_count": len(ambiguous_dims),
         "conflict_alerts": conflict_alerts,
         "matched_dimensions": matched_dims,
+        "ambiguous_dimensions": ambiguous_dims,
     }
 
 
@@ -1199,6 +1291,7 @@ def build_reconciliation_report(
             "extraction_reconciliation_coverage_pct": review_res["coverage_pct"],
             "conflict_alert_count": conflict_res["conflict_count"],
             "matched_3d_2d_dims": conflict_res["matched_count"],
+            "ambiguous_3d_2d_dims": conflict_res["ambiguous_count"],
             "iso_10110_codes_extracted": parsed_2d["summary_counts"]["iso_10110_codes"],
             "iso_10110_code_types": parsed_2d["summary_counts"]["iso_10110_code_types_present"],
             "ar_coating_specs_extracted": parsed_2d["summary_counts"]["ar_coating_specs"],
@@ -1208,6 +1301,7 @@ def build_reconciliation_report(
         "extracted_2d_annotations": parsed_2d,
         "conflict_alerts": conflict_res["conflict_alerts"],
         "matched_3d_2d_dimensions": conflict_res["matched_dimensions"],
+        "ambiguous_3d_2d_dimensions": conflict_res["ambiguous_dimensions"],
         "resolved_review_items": review_res["resolved_items"],
         "residual_gaps": review_res["residual_gaps"],
     }
@@ -1496,6 +1590,24 @@ def main() -> int:
     if args.self_test:
         dfmea_path = Path(args.dfmea_xlsx) if args.dfmea_xlsx else DEFAULT_DFMEA_XLSX
         step_path = Path(args.step_report) if args.step_report else DEFAULT_STEP_REPORT
+        missing = [str(p) for p in (dfmea_path, step_path) if not p.is_file()]
+        if missing:
+            print(
+                f"ERROR: --self-test requires external fixtures ({missing}). "
+                "When skill/ is installed standalone without parent examples/, pass --dfmea-xlsx and --step-report.",
+                file=sys.stderr,
+            )
+            return 2
+        if out_json or out_md:
+            script_dir_str = str(Path(__file__).resolve().parent)
+            if script_dir_str not in sys.path:
+                sys.path.insert(0, script_dir_str)
+            import validate_dfmea_5th as val5
+            prot_st = [dfmea_path, step_path]
+            if out_json:
+                val5.ensure_distinct_paths(out_json, prot_st, label="--out-json")
+            if out_md:
+                val5.ensure_distinct_paths(out_md, [*prot_st, *([out_json] if out_json else [])], label="--out-md")
         return run_self_test(dfmea_path, step_path, out_json, out_md)
 
     parsed_parts: List[Dict[str, Any]] = []
@@ -1521,6 +1633,30 @@ def main() -> int:
 
     merged_2d = merge_parsed_specs(parsed_parts)
 
+    protected_inputs: List[Path] = []
+    if args.json:
+        protected_inputs.append(Path(args.json))
+    for tp in args.spec_text or []:
+        protected_inputs.append(Path(tp))
+    for pp in args.pdf or []:
+        protected_inputs.append(Path(pp))
+    if args.dfmea_xlsx:
+        protected_inputs.append(Path(args.dfmea_xlsx))
+    if args.step_report:
+        protected_inputs.append(Path(args.step_report))
+    if out_json or out_md:
+        script_dir_str = str(Path(__file__).resolve().parent)
+        if script_dir_str not in sys.path:
+            sys.path.insert(0, script_dir_str)
+        import validate_dfmea_5th as val5
+        if out_json:
+            val5.ensure_distinct_paths(out_json, protected_inputs, label="--out-json")
+        if out_md:
+            md_prot = list(protected_inputs)
+            if out_json:
+                md_prot.append(out_json)
+            val5.ensure_distinct_paths(out_md, md_prot, label="--out-md")
+
     if args.dfmea_xlsx and args.step_report:
         report = build_reconciliation_report(merged_2d, Path(args.dfmea_xlsx), Path(args.step_report))
         write_outputs(report, out_json, out_md)
@@ -1535,6 +1671,8 @@ def main() -> int:
         return 0
 
     # Parse-only mode when DFMEA/STEP paths are not both supplied
+    if out_md is not None:
+        parser.error("--out-md requires both --dfmea-xlsx and --step-report (parse-only mode supports --out-json only)")
     if out_json:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(merged_2d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -238,9 +238,17 @@ def main() -> int:
     parser.add_argument("--params-json", help="Optional JSON file with project parameter overrides")
     parser.add_argument("--set", action="append", default=[], help="Key=Value parameter override (repeatable)")
     parser.add_argument("--out", help="Output path for instantiated DFMEA JSON")
+    parser.add_argument("--preview", action="store_true", help="Print truncated human preview instead of full JSON stdout")
     args = parser.parse_args()
 
-    lib = load_library(Path(args.library))
+    lib_path = Path(args.library)
+    if args.out:
+        protected = [lib_path]
+        if args.params_json:
+            protected.append(Path(args.params_json))
+        val5.ensure_distinct_paths(Path(args.out), protected, label="--out")
+
+    lib = load_library(lib_path)
     if args.list_modules:
         return list_modules_cli(lib)
     if args.verify_library:
@@ -264,8 +272,10 @@ def main() -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"SCAFFOLD WRITTEN: {out_p} ({result['reuse_row_count']} rows across {result['selected_modules']})")
-    else:
+    elif args.preview:
         print(json.dumps(result, ensure_ascii=False, indent=2)[:4000])
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 
